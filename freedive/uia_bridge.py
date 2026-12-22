@@ -71,6 +71,7 @@ _ROLE_MAP = {
     "ButtonControl": "button",
     "HyperlinkControl": "link",
     "EditControl": "field",
+    "DocumentControl": "document",
     "ComboBoxControl": "combobox",
     "TabItemControl": "tab",
     "MenuItemControl": "menuitem",

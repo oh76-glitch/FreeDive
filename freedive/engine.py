@@ -337,7 +337,25 @@ class WindowsDesktopExecutor(Executor):
         # Ensure target app has keyboard focus before sending `press` or `type` (never moves physical mouse!)
         if self.live and v in ("press", "type") and self.target_hwnd:
             focus_hwnd(self.target_hwnd)
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.04)
+
+        # Fast Unicode clipboard paste for long text (>40 chars or non-ASCII like Arabic) so Word/Notepad/Docs
+        # receive whole paragraphs cleanly in 50ms with zero dropped characters!
+        if self.live and v == "type":
+            txt = str(a.get("text", ""))
+            if len(txt) > 40 or any(ord(ch) > 127 for ch in txt):
+                res = ExecResult(cmd, posted_t=self.clock.now())
+                ok_cp, err_cp = copy_to_clipboard(txt)
+                if ok_cp:
+                    await asyncio.sleep(0.03)
+                    self.backend.post(OSEvent("key_down", key="control"))
+                    self.backend.post(OSEvent("key_down", key="v"))
+                    await asyncio.sleep(0.02)
+                    self.backend.post(OSEvent("key_up", key="v"))
+                    self.backend.post(OSEvent("key_up", key="control"))
+                    res.injected = True
+                    self.on_step(_friendly_step(cmd), "done", time.perf_counter() - t0)
+                    return res
 
         res = await super().execute(cmd, frame)
         if v not in ("done", "wait", "inspect", "note", "task"):

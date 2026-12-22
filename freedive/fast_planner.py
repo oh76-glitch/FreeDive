@@ -413,12 +413,12 @@ def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
     m_ps = re.match(r'^run_ps\s+["\'](.+)["\']$', line, re.I)
     if m_ps:
         return ("run_ps", m_ps.group(1).strip()[:300])
-    m_doc = re.match(r'^create_doc\s+["\']([^"\']+)["\']\s+["\'](.+)["\']$', line, re.I)
+    m_doc = re.match(r'^create_doc\s+["\']([^"\']+)["\'](?:\s+["\'](.*)["\'])?$', line, re.I)
     if m_doc:
-        return ("create_doc", (m_doc.group(1).strip(), m_doc.group(2).strip()))
-    m_xls = re.match(r'^create_excel\s+["\']([^"\']+)["\']\s+["\'](.+)["\']$', line, re.I)
+        return ("create_doc", (m_doc.group(1).strip(), (m_doc.group(2) or "").strip()))
+    m_xls = re.match(r'^create_excel\s+["\']([^"\']+)["\'](?:\s+["\'](.*)["\'])?$', line, re.I)
     if m_xls:
-        return ("create_excel", (m_xls.group(1).strip(), m_xls.group(2).strip()))
+        return ("create_excel", (m_xls.group(1).strip(), (m_xls.group(2) or "").strip()))
     m_cal = re.match(r'^add_calendar\s+["\']([^"\']+)["\']\s+["\']([^"\']+)["\'](?:\s+(\d+))?(?:\s+["\']([^"\']*)["\'])?$', line, re.I)
     if m_cal:
         mins = int(m_cal.group(3)) if m_cal.group(3) else 60
@@ -436,6 +436,8 @@ def _normalize_line(
     line = raw.strip().strip("`").lstrip("-*• ").strip()
     if not line:
         return None
+    # Normalize curly/smart quotes from 8B models so parse_line never rejects valid text
+    line = line.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
 
     # 0. Navigation shorthand aliases (`back`, `forward`, `refresh`, `new_tab`, `close_tab`)
     nav_map = {
@@ -945,14 +947,23 @@ class FastOllamaPlanner:
                 saw_done = True
                 return True
 
-            # ROLE SAFETY GUARD: never let `type #N "..."` type into a non-text button/menu!
+            # ROLE SAFETY GUARD: if `type #N "..."` targets a non-text element (e.g. Word page/ribbon button),
+            # DON'T throw away the user's text! Convert it to direct `type "..."` into the active document/field
+            # when it's prose/content (>20 chars or inside Word/Notepad/Docs), otherwise escalate to Vision.
             if cmd.verb == "el_type" and table is not None:
                 el_info = table.elements.get(cmd.args.get("el"))
-                if isinstance(el_info, dict) and str(el_info.get("role") or "").lower() not in ("field", "combobox", "edit", "searchfield"):
-                    if b64_img is None:
+                role = str(el_info.get("role") or "").lower() if isinstance(el_info, dict) else ""
+                if role not in ("field", "document", "combobox", "edit", "searchfield"):
+                    txt_val = str(cmd.args.get("text") or "")
+                    if len(txt_val) >= 16 or any(
+                        w in _hwnd_title(cur_target_hwnd).lower() for w in ("word", "notepad", "docs", "code", "writer")
+                    ):
+                        cmd = Command("type", {"text": txt_val}, f'type "{txt_val}"', cmd.index)
+                    elif b64_img is None:
                         need_vision = True
                         return True
-                    return False
+                    else:
+                        cmd = Command("type", {"text": txt_val}, f'type "{txt_val}"', cmd.index)
 
             # HARD PYTHON DEDUPLICATION GUARD
             scope, dkey = _cmd_dedup_key(cmd)
