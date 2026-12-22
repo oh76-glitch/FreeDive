@@ -1,11 +1,15 @@
-"""FreeDive Agentic Multi-Step Planner (Plan-and-Execute + Hybrid UIA/Vision + Self-Correction).
+"""FreeDive Agentic Multi-Step Planner (Plan-and-Execute + Hybrid UIA/Vision + Hard Anti-Repeat Guard).
 
 Three speeds, one unified engine:
 - Simple tasks: 0.4-1.2s text-only UIA pass, zero planning overhead.
-- Complex multi-step tasks: ~0.5s text-only Task Decomposer creates an explicit numbered
-  checklist, then executes 1 verified action per turn (up to 16 turns) across apps with
-  working memory (`note`), active window retargeting after `open`/`focus`, per-turn
-  UIA-first -> 1-turn Vision escalation, and 16x16 perceptual screen-diff self-correction.
+- Complex multi-step tasks: ~0.5s text-only Task Decomposer creates a compact roadmap,
+  then executes 1 verified action per turn (up to 10 turns) across apps with:
+  * Hard Python-enforced action deduplication (never re-opens the same app, never re-types
+    the same text, never repeats the same click/shortcut in a loop).
+  * Explicit "Already completed (DO NOT REPEAT)" history instead of stale step pointers.
+  * Active foreground window retargeting after `open` / `focus`.
+  * Per-turn UIA-first (~0.8s) -> 1-turn Vision escalation (~4.5s) -> auto-return to UIA.
+  * 16x16 perceptual frame-diff stuck detection + structured trace log (~/.freedive/trace.log).
 """
 
 from __future__ import annotations
@@ -107,7 +111,7 @@ Rules:
 - Write "Open <app or https://url>" directly (never "Press Win+S" or Start Menu search)."""
 
 UIA_SYSTEM_PROMPT = """You control a Windows PC one verified step at a time using the live UI list.
-Reply ONLY with ONE command (or `type #N "text"` followed by `press return`), plus optional `step_done`. No markdown or prose.
+Reply ONLY with ONE command (or `type #N "text"` followed by `press return`). No markdown or prose.
 Commands:
 press #N           (click element #N ONLY if its exact quoted name in UI matches your target)
 type #N "text"     (type into field #N)
@@ -118,18 +122,18 @@ focus "WindowName" (switch to an already-open window in Open windows)
 scroll 500 500 0 360   (positive=down, negative=up)
 wait 1000          (wait ms for loading)
 note "fact"        (save a fact to Memory)
-step_done          (mark [CURRENT] Plan step done)
 say "answer"       (answer a question)
 need_vision        (output ONLY this word if the target is NOT clearly listed in UI, e.g. video thumbnail, icon, image, canvas, or visual check)
-done "summary"     (ONLY when the entire Task is finished)
+done "summary"     (emit this IMMEDIATELY once all parts of the Task are finished)
 
 Critical rules:
-- Output ONLY the SINGLE next action for the current screen — NEVER chain actions across apps (e.g. NEVER `open` and `type` in the same turn).
+- NEVER repeat any action listed in "Already completed". Move straight to the NEXT unfinished step, or emit `done "ok"` if finished!
+- Output ONLY the SINGLE next action for the current screen — NEVER chain `open` and `type` in the same turn.
 - NEVER guess a random `#N` element. If the button/link/video you need is not in `UI:`, output ONLY: need_vision
 - If the user asks a question answered by Window/UI, reply with: say "..." then done "ok"."""
 
 VISION_SYSTEM_PROMPT = """You control a Windows PC one verified step at a time using the screenshot (0-1000 coordinate grid: 0,0 top-left, 1000,1000 bottom-right).
-Reply ONLY with ONE command (or `click X Y` / `type "text"` then `press return`), plus optional `step_done`. No markdown or prose.
+Reply ONLY with ONE command (or `type "text"` then `press return`). No markdown or prose.
 Commands:
 click X Y
 double X Y
@@ -143,12 +147,12 @@ open "AppOrURL"    (open Windows app, folder, or https:// URL)
 focus "WindowName" (switch to an open window)
 wait 1000
 note "fact"
-step_done
 say "answer"
 done "summary"
 
 Critical rules:
-- Output ONLY the SINGLE next action visible on THIS screenshot — wait for the next screenshot before acting in a new window/page.
+- NEVER repeat any action listed in "Already completed". Move to the NEXT unfinished step, or emit `done "ok"` if finished!
+- Output ONLY the SINGLE next action visible on THIS screenshot.
 - If the user asks a question (what/who/where/describe/tell me/read), reply ONLY with: say "short factual answer" then done "ok". Do NOT click or type.
 - Click visible targets directly (videos, thumbnails, buttons, links) rather than searching."""
 
@@ -163,16 +167,44 @@ Never emit click, type, or press."""
 
 
 def _frame_signature(img: Image.Image) -> bytes:
-    """Fast 16x16 grayscale fingerprint (~0.4ms) for detecting whether an action changed the screen."""
     small = img.convert("L").resize((16, 16), Image.Resampling.BILINEAR)
     return small.tobytes()
 
 
 def _sig_diff(a: bytes | None, b: bytes | None) -> float:
-    """Mean absolute pixel diff (0..255) between two 16x16 signatures."""
     if not a or not b or len(a) != len(b):
         return 255.0
     return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+
+
+def _cmd_dedup_key(cmd: Command) -> tuple[str, str]:
+    """Return (scope, key) for hard anti-repeat enforcement.
+
+    scope == 'task': never repeat anywhere in the same task (e.g. open same app, type exact same text).
+    scope == 'consecutive': never repeat twice in a row (e.g. click same spot, press same shortcut).
+    scope == 'repeatable': allowed to repeat (scroll, wait, say, done).
+    """
+    v, a = cmd.verb, cmd.args
+    if v == "open":
+        tgt = str(a.get("text") or a.get("target") or "").strip().lower()
+        return ("task", f"open:{tgt}")
+    if v in ("type", "el_type"):
+        txt = str(a.get("text") or "").strip().lower()
+        return ("task", f"type:{txt}")
+    if v in ("click", "double"):
+        # Bucket coordinates within 12px so jittery re-clicks on the exact same pixel are caught too
+        bx = int(a.get("x", 0)) // 12
+        by = int(a.get("y", 0)) // 12
+        return ("consecutive", f"{v}:{bx},{by}")
+    if v in ("el_press", "el_focus"):
+        return ("consecutive", f"{v}:{a.get('el')}")
+    if v == "press":
+        keys = "+".join(str(k).lower() for k in (a.get("keys") or []))
+        # Navigation keys like tab/down/backspace can repeat, but shortcuts/return shouldn't loop blindly
+        if keys in ("tab", "down", "up", "left", "right", "backspace"):
+            return ("repeatable", f"press:{keys}")
+        return ("consecutive", f"press:{keys}")
+    return ("repeatable", cmd.raw.lower())
 
 
 class FastScreenGrabber:
@@ -269,7 +301,6 @@ def _is_need_vision(raw: str) -> bool:
 
 
 def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
-    """Parse agentic meta-commands (`step_done`, `note "..."`, `focus "Window"`, `wait MS`)."""
     line = raw.strip().strip("`").lstrip("-*• ").strip()
     if not line:
         return None
@@ -311,7 +342,6 @@ def _normalize_line(raw: str, frame_w: int, frame_h: int, table: ElementTable | 
     m_rc = re.match(r"^rightclick\s+(\d+)[,\s]+(\d+)$", line, re.I)
     if m_rc:
         line = f"click {m_rc.group(1)} {m_rc.group(2)} right"
-    # Convert 0-1000 grid coordinates to frame pixels for coordinate verbs
     parts = line.split()
     verb = parts[0].lower()
     if verb in ("click", "double", "move", "point") and len(parts) >= 3:
@@ -350,7 +380,6 @@ def _normalize_line(raw: str, frame_w: int, frame_h: int, table: ElementTable | 
 
 
 def _compact_ui_lines(table: ElementTable, limit: int = 36) -> str:
-    """Format UIA elements concisely (~8 tokens/element) for ultra-fast text-only reasoning."""
     out: list[str] = []
     for n, el in list(table.elements.items())[:limit]:
         role = str(el.get("role") or "el")
@@ -363,23 +392,8 @@ def _compact_ui_lines(table: ElementTable, limit: int = 36) -> str:
     return "\n".join(out)
 
 
-def _format_plan(plan: list[str], step_idx: int) -> str:
-    lines: list[str] = []
-    for i, step in enumerate(plan):
-        if i < step_idx:
-            tag = "[DONE]"
-        elif i == step_idx:
-            tag = "[CURRENT]"
-        else:
-            tag = "[TODO]"
-        lines.append(f"{i + 1}. {tag} {step}")
-    return "\n".join(lines)
-
-
 async def _wait_for_opened_window(old_hwnd: int, hint: str, timeout_s: float = 2.0) -> int:
-    """Wait briefly for a newly opened app/URL to take foreground and return its HWND."""
     deadline = time.monotonic() + timeout_s
-    # Clean URL hints like "https://youtube.com" -> "youtube"
     clean_hint = re.sub(r"^https?://(?:www\.)?", "", hint.strip(), flags=re.I).split("/")[0].split(".")[0]
     while time.monotonic() < deadline:
         fg = get_foreground_hwnd()
@@ -395,7 +409,7 @@ async def _wait_for_opened_window(old_hwnd: int, hint: str, timeout_s: float = 2
 
 
 class FastOllamaPlanner:
-    """Agentic 2-stage streaming Ollama planner with Plan-and-Execute, 1-action-per-turn discipline, and self-correction."""
+    """Agentic 2-stage streaming Ollama planner with Plan-and-Execute, hard deduplication, and self-correction."""
 
     def __init__(self) -> None:
         self._client: httpx.AsyncClient | None = None
@@ -423,18 +437,15 @@ class FastOllamaPlanner:
         client: httpx.AsyncClient,
         model: str,
         task_text: str,
-        open_windows: list[tuple[int, str]],
     ) -> list[str]:
-        """Fast (~0.4-0.7s) text-only task decomposer returning 2-5 numbered steps."""
-        win_str = ", ".join(t[:32] for _h, t in open_windows[:6]) if open_windows else "none"
         payload = {
             "model": model,
             "stream": False,
             "keep_alive": "30m",
-            "options": {"temperature": 0.0, "num_predict": 120},
+            "options": {"temperature": 0.0, "num_predict": 90},
             "messages": [
                 {"role": "system", "content": DECOMPOSER_SYSTEM_PROMPT},
-                {"role": "user", "content": f"Open windows: {win_str}\nTask: {task_text}"},
+                {"role": "user", "content": f"Task: {task_text}"},
             ],
         }
         try:
@@ -471,6 +482,8 @@ class FastOllamaPlanner:
         killswitch: KillSwitch,
         history: list[str],
         notes: list[str],
+        seen_task_keys: set[str],
+        last_turn_keys: set[str],
         live: bool,
         cur_target_hwnd: int,
         on_step: Callable[[str, str, float], None] | None,
@@ -485,7 +498,7 @@ class FastOllamaPlanner:
             "keep_alive": "30m",
             "options": {
                 "temperature": 0.0 if b64_img is None else 0.1,
-                "num_predict": 65 if b64_img is None else 90,
+                "num_predict": 60 if b64_img is None else 85,
             },
             "messages": [
                 {"role": "system", "content": sys_prompt},
@@ -496,12 +509,13 @@ class FastOllamaPlanner:
         buf = ""
         raw_lines: list[str] = []
         turn_cmds: list[str] = []
+        turn_keys: set[str] = set()
+        duplicate_blocked: list[str] = []
         saw_done = False
         saw_say_only = False
         acted = False
         last_verb = ""
         need_vision = False
-        step_done_count = 0
         retarget_hwnd = 0
         last_summary = ""
         blocked_reason = ""
@@ -509,9 +523,8 @@ class FastOllamaPlanner:
         ttft_s: float | None = None
 
         async def _handle_line(raw_line: str) -> bool:
-            """Process one model output line with strict 1-action-per-turn safety. Return True to end turn."""
             nonlocal need_vision, saw_done, saw_say_only, acted, last_verb
-            nonlocal step_done_count, retarget_hwnd, last_summary, blocked_reason
+            nonlocal retarget_hwnd, last_summary, blocked_reason
             clean_raw = raw_line.strip()
             if clean_raw:
                 raw_lines.append(clean_raw)
@@ -523,19 +536,20 @@ class FastOllamaPlanner:
             if meta is not None:
                 kind, val = meta
                 if kind == "step_done":
-                    step_done_count += 1
-                    history.append("step_done")
-                    # Once an action ran AND step_done arrived, stop turn to observe fresh screen!
                     return acted
                 if kind == "note":
                     notes.append(str(val))
-                    history.append(f'note "{val}"')
+                    history.append(f'Turn {turn}: note "{val}"')
                     if on_step:
                         on_step(f'Noted: "{str(val)[:34]}"', "done", 0.0)
                     return False
                 if kind == "focus":
                     if acted:
-                        return True  # Never chain focus after another UI action without re-observing
+                        return True
+                    fkey = f"focus:{str(val).lower()}"
+                    if fkey in last_turn_keys:
+                        duplicate_blocked.append(f'focus "{val}"')
+                        return False
                     t_f = time.perf_counter()
                     if live:
                         ok, new_hwnd, title = await asyncio.to_thread(focus_window_by_name, str(val))
@@ -547,18 +561,19 @@ class FastOllamaPlanner:
                         acted = True
                         last_verb = "focus"
                         turn_cmds.append(f'focus "{title}"')
-                        history.append(f'focus "{title}" (ok)')
+                        turn_keys.add(fkey)
+                        history.append(f'Turn {turn}: focus "{title}" (ok)')
                         if on_step:
                             lbl = f'Switched to "{title[:30]}"' + ("" if live else " (dry-run)")
                             on_step(lbl, "done", time.perf_counter() - t_f)
-                        return True  # Stop turn immediately so next turn reads the focused window's UI!
-                    history.append(f'focus "{val}" (err: {title})')
+                        return True
+                    history.append(f'Turn {turn}: focus "{val}" (err: {title})')
                     return False
                 if kind == "wait":
                     ms = int(val)
-                    await asyncio.sleep(ms / 1000.0 if live else min(0.15, ms / 1000.0))
+                    await asyncio.sleep(ms / 1000.0 if live else min(0.12, ms / 1000.0))
                     turn_cmds.append(f"wait {ms}")
-                    history.append(f"wait {ms}ms")
+                    history.append(f"Turn {turn}: wait {ms}ms")
                     if on_step:
                         on_step(f"Waited {ms / 1000:.1f}s", "done", ms / 1000.0)
                     return True
@@ -571,10 +586,17 @@ class FastOllamaPlanner:
                 saw_done = True
                 return True
 
+            # HARD PYTHON DEDUPLICATION GUARD (never lets a 4B model redo completed steps!)
+            scope, dkey = _cmd_dedup_key(cmd)
+            if scope == "task" and dkey in seen_task_keys:
+                duplicate_blocked.append(cmd.raw)
+                return False
+            if scope == "consecutive" and dkey in last_turn_keys:
+                duplicate_blocked.append(cmd.raw)
+                return False
+
             # STRICT 1-ACTION-PER-TURN GUARD:
-            # Never blindly execute speculative follow-up commands (like `type` after `open` or a 2nd `click`)
-            # before observing the actual updated window/UI!
-            # The ONLY safe pair in one turn is `type`/`el_type` followed by `press return` (or `say` after anything).
+            # Only allow chaining `press return` right after `type`/`el_type`, or `say` after anything.
             if acted and cmd.verb != "say":
                 is_submit_enter = (
                     last_verb in ("type", "el_type")
@@ -592,7 +614,12 @@ class FastOllamaPlanner:
 
             res = await executor.execute(cmd, frame)
             turn_cmds.append(cmd.raw)
-            history.append(f"{cmd.raw} ({'err: ' + res.error if res.error else 'ok'})")
+            history.append(f"Turn {turn}: {cmd.raw} ({'err: ' + res.error if res.error else 'ok'})")
+            if not res.error:
+                if scope == "task":
+                    seen_task_keys.add(dkey)
+                if scope in ("task", "consecutive"):
+                    turn_keys.add(dkey)
 
             if cmd.verb == "open" and not res.error:
                 acted = True
@@ -602,9 +629,7 @@ class FastOllamaPlanner:
                     new_fg = await _wait_for_opened_window(cur_target_hwnd, target_str, timeout_s=2.2)
                     if new_fg:
                         retarget_hwnd = new_fg
-                # Auto-advance step when an explicit "Open ..." step succeeded!
-                step_done_count += 1
-                return True  # Always re-observe newly opened app/URL before typing or clicking!
+                return True  # Always re-observe newly opened app/URL!
 
             if cmd.verb == "say":
                 saw_say_only = not acted
@@ -614,11 +639,6 @@ class FastOllamaPlanner:
             acted = True
             last_verb = cmd.verb
             saw_say_only = False
-
-            # After clicking/pressing/scrolling, stop turn unless we just typed (which may chain `press return`)
-            if cmd.verb not in ("type", "el_type"):
-                # Allow one more line ONLY to capture a trailing `step_done` or `done`
-                return False
             return False
 
         async with client.stream("POST", "/api/chat", json=payload) as resp:
@@ -664,7 +684,6 @@ class FastOllamaPlanner:
             finally:
                 await lines_iter.aclose()
 
-        # Flush final unterminated line if we didn't already stop the turn
         if not need_vision and not saw_done and not blocked_reason and buf.strip() and not killswitch.stopped:
             if not (acted and last_verb in ("open", "focus")):
                 await _handle_line(buf)
@@ -679,16 +698,17 @@ class FastOllamaPlanner:
 
         _trace(
             f"turn={turn} stage={stage} ttft={ttft_s}s raw={raw_lines!r} ran={turn_cmds!r} "
-            f"need_vision={need_vision} done={saw_done} retarget={retarget_hwnd}"
+            f"dup_blocked={duplicate_blocked!r} need_vision={need_vision} done={saw_done}"
         )
 
         return {
             "turn_cmds": turn_cmds,
+            "turn_keys": turn_keys,
+            "duplicate_blocked": duplicate_blocked,
             "saw_done": saw_done,
             "saw_say_only": saw_say_only,
             "acted": acted,
             "need_vision": need_vision,
-            "step_done_count": step_done_count,
             "retarget_hwnd": retarget_hwnd,
             "last_summary": last_summary,
             "blocked_reason": blocked_reason,
@@ -713,11 +733,10 @@ class FastOllamaPlanner:
         """Run an adaptive agentic loop: fast 1-step for simple requests, Plan-and-Execute for complex workflows."""
         client = await self._http()
         complex_mode = (not guide) and is_complex_task(task_text)
-        turn_limit = max_turns if max_turns is not None else (16 if complex_mode else 6)
+        turn_limit = max_turns if max_turns is not None else (10 if complex_mode else 4)
         vision_edge = min(max_edge, 512)
         live = bool(getattr(executor, "live", True))
 
-        # Never start targeted at FreeDive's own popover
         if _is_own_window(target_hwnd):
             target_hwnd = 0
 
@@ -726,24 +745,22 @@ class FastOllamaPlanner:
         history: list[str] = []
         notes: list[str] = []
         plan: list[str] = []
-        step_idx = 0
+        seen_task_keys: set[str] = set()
+        last_turn_keys: set[str] = set()
         last_summary = ""
-        last_turn_cmds: list[str] = []
         prev_sig: bytes | None = None
         prev_win_title = ""
         stuck_count = 0
+        dup_block_streak = 0
         stuck_hint = ""
         self.last_metrics = {}
         self.last_plan = []
 
-        # --- Fast Text-Only Decomposition (~0.5s) for Complex Multi-Step Tasks ---
+        # --- Fast Text-Only Decomposition (~0.4s) for Complex Multi-Step Tasks ---
         if complex_mode:
             if on_state:
                 on_state("thinking", "Planning steps…")
-            open_wins = await asyncio.to_thread(list_open_windows, 8)
-            plan = await self._decompose_task(
-                client=client, model=model, task_text=task_text, open_windows=open_wins
-            )
+            plan = await self._decompose_task(client=client, model=model, task_text=task_text)
             self.last_plan = list(plan)
             _trace(f"plan={plan!r}")
             if plan and on_step:
@@ -755,8 +772,7 @@ class FastOllamaPlanner:
                 return "stopped", "Stopped"
 
             if plan and on_state:
-                cur_lbl = plan[min(step_idx, len(plan) - 1)][:30]
-                on_state("working", f"Step {min(step_idx + 1, len(plan))}/{len(plan)}: {cur_lbl}")
+                on_state("working", f"Step {min(turn, len(plan))}/{len(plan)}…")
 
             t_turn = time.perf_counter()
             frame, jpeg, disp, cur_sig = await asyncio.to_thread(
@@ -768,7 +784,7 @@ class FastOllamaPlanner:
             else:
                 table, win_title, win_hwnd = el_res, "", 0
 
-            # Follow the target window across monitors automatically!
+            # Follow target window across monitors automatically
             if win_hwnd and win_hwnd != target_hwnd and not _is_own_window(win_hwnd):
                 target_hwnd = win_hwnd
                 executor.target_hwnd = target_hwnd
@@ -781,38 +797,24 @@ class FastOllamaPlanner:
                     if isinstance(el_res, tuple):
                         table, win_title, win_hwnd = el_res
 
-            # --- Visual Change Verification & Repeat/Stuck Self-Correction ---
+            # --- Visual Change Verification (in live mode) ---
             use_vision_this_turn = guide
-            repeated_same = bool(last_turn_cmds) and history.count(f"{last_turn_cmds[0]} (ok)") >= 2
-            if turn > 1 and prev_sig is not None and live:
+            if turn > 1 and prev_sig is not None and live and last_turn_keys:
                 diff = _sig_diff(prev_sig, cur_sig)
                 same_window = (win_title == prev_win_title)
-                if diff < 1.2 and same_window and last_turn_cmds:
+                if diff < 1.2 and same_window:
                     stuck_count += 1
                     if stuck_count == 1:
                         use_vision_this_turn = True
                         stuck_hint = (
-                            "HINT: Your previous action caused NO visible screen change. "
-                            "Inspect the screenshot carefully and click the visible target directly or try a shortcut."
-                        )
-                    elif stuck_count == 2:
-                        use_vision_this_turn = True
-                        stuck_hint = (
-                            "HINT: Still no visible change. Try a completely different approach: "
-                            "keyboard shortcut (Enter/Tab/Escape/Ctrl+L), `open \"...\"`, or a different element."
+                            "HINT: Your previous action had NO visible effect on screen. "
+                            "Inspect the screenshot and try a DIFFERENT button/coordinate/shortcut, or emit `done \"ok\"` if the task is already complete."
                         )
                     else:
-                        return "done", last_summary or "Stopped: screen did not respond to further actions"
+                        _trace("=== END stuck_stop ===")
+                        return "done", last_summary or "Done"
                 else:
                     stuck_count = 0
-                    stuck_hint = ""
-            elif repeated_same:
-                stuck_hint = (
-                    f"HINT: You already ran `{last_turn_cmds[0]}`. Do NOT repeat it — "
-                    "emit `step_done` and move to the next step, or try a different command."
-                )
-            else:
-                stuck_hint = ""
 
             open_wins = await asyncio.to_thread(list_open_windows, 6) if complex_mode else []
 
@@ -824,17 +826,19 @@ class FastOllamaPlanner:
                     parts.append("Open windows: " + ", ".join(t[:32] for _h, t in open_wins))
                 parts.append(f"Task: {task_text}")
                 if plan:
-                    parts.append("Plan:\n" + _format_plan(plan, step_idx))
+                    parts.append("Plan: " + " -> ".join(f"{i + 1}. {s}" for i, s in enumerate(plan)))
+                if history:
+                    parts.append("Already completed (DO NOT REPEAT):\n- " + "\n- ".join(history[-8:]))
                 if notes:
                     parts.append("Memory: " + " | ".join(notes[-5:]))
                 if table is not None and len(table) > 0 and not guide:
                     parts.append("UI:\n" + _compact_ui_lines(table, limit=ui_limit))
-                if history:
-                    parts.append("Done so far: " + "; ".join(history[-8:]))
                 if stuck_hint:
                     parts.append(stuck_hint)
                 if include_turn:
-                    parts.append(f"Turn {turn}/{turn_limit}. Output ONE next command only.")
+                    parts.append(f"Turn {turn}/{turn_limit}. Emit the SINGLE next remaining step from Plan; emit `done \"ok\"` ONLY after every step is done.")
+                else:
+                    parts.append("Emit the SINGLE next remaining step from Plan; emit `done \"ok\"` ONLY after every step is done.")
                 return "\n".join(parts)
 
             outcome: dict[str, Any] | None = None
@@ -857,6 +861,8 @@ class FastOllamaPlanner:
                     killswitch=killswitch,
                     history=history,
                     notes=notes,
+                    seen_task_keys=seen_task_keys,
+                    last_turn_keys=last_turn_keys,
                     live=live,
                     cur_target_hwnd=target_hwnd,
                     on_step=on_step,
@@ -869,7 +875,6 @@ class FastOllamaPlanner:
                     return "stopped", f"Blocked: {outcome['blocked_reason']}"
 
                 if outcome.get("need_vision"):
-                    # 1-turn vision escalation ONLY — next turn returns to fast 0.8s UIA!
                     outcome = None
 
             # --- STAGE 2: Fast Streaming Vision Pass (~4.5s on 512px JPEG) ---
@@ -892,6 +897,8 @@ class FastOllamaPlanner:
                     killswitch=killswitch,
                     history=history,
                     notes=notes,
+                    seen_task_keys=seen_task_keys,
+                    last_turn_keys=last_turn_keys,
                     live=live,
                     cur_target_hwnd=target_hwnd,
                     on_step=on_step,
@@ -903,11 +910,7 @@ class FastOllamaPlanner:
                 if outcome.get("blocked_reason"):
                     return "stopped", f"Blocked: {outcome['blocked_reason']}"
 
-            # Advance Plan step index when `step_done` fired
-            if plan and outcome.get("step_done_count", 0) > 0:
-                step_idx = min(len(plan) - 1, step_idx + int(outcome["step_done_count"]))
-
-            # Dynamically follow newly opened/focused windows across apps (ignoring FreeDive itself!)
+            # Follow newly opened/focused windows across apps
             retarget = int(outcome.get("retarget_hwnd") or 0)
             if retarget and not _is_own_window(retarget):
                 target_hwnd = retarget
@@ -920,28 +923,36 @@ class FastOllamaPlanner:
 
             if outcome.get("last_summary"):
                 last_summary = outcome["last_summary"]
+
             turn_cmds = outcome.get("turn_cmds") or []
-            last_turn_cmds = turn_cmds
+            dup_blocked = outcome.get("duplicate_blocked") or []
             prev_sig = cur_sig
             prev_win_title = win_title
 
-            saw_done = bool(outcome.get("saw_done"))
-            if saw_done and plan and step_idx < len(plan) - 1 and outcome.get("acted"):
-                step_idx += 1
-                saw_done = False
-
-            if saw_done or guide or outcome.get("saw_say_only"):
+            # Trust `done` immediately — NEVER override it into looping!
+            if outcome.get("saw_done") or guide or outcome.get("saw_say_only"):
                 _trace(f"=== END done summary={last_summary!r} ===")
                 return "done", last_summary or "Done"
 
-            if not turn_cmds and not outcome.get("step_done_count"):
-                if not use_vision_this_turn:
-                    stuck_count += 1
-                    stuck_hint = "HINT: No command ran. Inspect the screenshot and take the next concrete action."
-                else:
+            # If a duplicate action was hard-blocked and nothing new ran:
+            if dup_blocked and not turn_cmds:
+                dup_block_streak += 1
+                if dup_block_streak >= 2:
+                    _trace(f"=== END dup_block_stop blocked={dup_blocked!r} ===")
                     return "done", last_summary or "Done"
+                stuck_hint = (
+                    f"BLOCKED DUPLICATE: `{dup_blocked[0]}` was ALREADY executed earlier! "
+                    "Do NOT emit it again — emit ONLY the NEXT unfinished command, or `done \"ok\"` if finished."
+                )
+            elif not turn_cmds:
+                _trace("=== END no_cmd ===")
+                return "done", last_summary or "Done"
+            else:
+                dup_block_streak = 0
+                stuck_hint = ""
+                last_turn_keys = set(outcome.get("turn_keys") or set())
 
-            await asyncio.sleep(0.35 if live else 0.10)
+            await asyncio.sleep(0.35 if live else 0.08)
 
         _trace(f"=== END turn_limit summary={last_summary!r} ===")
         return "done", last_summary or "Completed"
