@@ -4,13 +4,14 @@
 
 Built on top of the open-source [Freefall](https://github.com/walidboulanouar/freefall) engine, re-engineered for native Windows speed, multi-monitor awareness, and Background mode control without hijacking your physical mouse.
 
-## Why FreeDive is Fast
+## Why FreeDive is Fast & Capable of Complex Tasks
 
-Vision encoders on local GPUs typically spend 5–25 seconds just encoding a screenshot before emitting the first token. FreeDive solves this with a **3-tier hybrid pipeline**:
+Vision encoders on local GPUs typically spend 5–25 seconds just encoding a screenshot before emitting the first token. FreeDive solves both **speed** and **multi-step reliability** with an adaptive **Plan-and-Execute Hybrid Architecture**:
 
-1. **Tier 0 — Instant & Direct UIA (~0.2s, zero LLM call):** Scrolling, play/pause/mute/fullscreen, window maximize/minimize/focus, YouTube Shorts navigation, opening apps/URLs, and exact named controls execute directly via Windows UI Automation.
-2. **Tier 1 — UIA-First LLM (~0.8s–1.2s, KV-cached text pass):** Streams the live Windows UI Automation tree (tabs, buttons, search boxes, menus, links) to local Ollama (`qwen3-vl:4b-instruct`) with a constant ~175-token prompt and **no image encoding**. Handles casual or slightly misheard human speech cleanly.
-3. **Tier 2 — Automatic Streaming Vision Fallback (~4.5s–5.5s):** Whenever a target is purely visual (e.g. a video thumbnail, unlabelled icon, image, or screen layout question), Tier 1 emits `need_vision` in ~0.4s and FreeDive immediately streams a `512px` screenshot of the active monitor, executing each command line-by-line as it streams.
+1. **Tier 0 — Instant & Direct UIA (~0.2s, zero LLM call):** Simple 1-step commands (scrolling, play/pause/mute/fullscreen, window maximize/minimize/focus, YouTube Shorts navigation, opening apps/URLs, exact named controls) execute directly via Windows UI Automation.
+2. **Tier 1 — UIA-First LLM (~0.7s–1.2s, KV-cached text pass):** Streams the live Windows UI Automation tree (tabs, buttons, search boxes, menus, links) to local Ollama (`qwen3-vl:4b-instruct`) with a constant prompt and **no image encoding**. Handles casual or slightly misheard human speech cleanly.
+3. **Tier 2 — 1-Turn Automatic Streaming Vision Fallback (~4.5s–5.5s):** Whenever a target is purely visual (e.g. a video thumbnail, unlabelled icon, image, or screen layout question), Tier 1 emits `need_vision` in ~0.4s and FreeDive streams a `512px` screenshot for that turn — then automatically drops right back to the 0.8s UIA tier on the next step.
+4. **Complex Multi-Step Plan-and-Execute (up to 16 turns):** Multi-step requests (*"Open Notepad, write a grocery list, and save it"* or *"Open YouTube, search lo-fi beats, play the first video, and turn on captions"*) automatically run a ~0.5s text-only **Task Decomposer** into a live numbered checklist, carry facts across apps via **Working Memory (`note`)**, automatically follow newly opened/focused windows across monitors (`open` / `focus`), and detect no-op clicks via 16×16 perceptual screen-diffing to **self-correct** via Vision.
 
 ## Features
 

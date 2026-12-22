@@ -294,6 +294,47 @@ def find_target_window(hint: str | None = None, fallback_hwnd: int = 0):
     return candidates[0][0] if candidates else None
 
 
+def list_open_windows(limit: int = 8) -> list[tuple[int, str]]:
+    """Return [(hwnd, title), ...] of visible non-FreeDive top-level windows."""
+    with auto.UIAutomationInitializerInThread():
+        root = auto.GetRootControl()
+        out: list[tuple[int, str]] = []
+        for w in root.GetChildren():
+            try:
+                nm = (w.Name or "").strip()
+                if not nm or nm in ("FreeDive", "Freefall", "Program Manager") or w.IsOffscreen:
+                    continue
+                r = w.BoundingRectangle
+                if r.width() < 80 or r.height() < 60:
+                    continue
+                hwnd = int(w.NativeWindowHandle or 0)
+                if hwnd:
+                    out.append((hwnd, nm[:70]))
+                    if len(out) >= limit:
+                        break
+            except Exception:
+                continue
+        return out
+
+
+def focus_window_by_name(query: str) -> tuple[bool, int, str]:
+    """Focus an open top-level window matching `query` and return (ok, hwnd, title)."""
+    with auto.UIAutomationInitializerInThread():
+        w = find_target_window(hint=query)
+        if w is None:
+            return False, 0, f'window "{query}" not found'
+        hwnd = int(w.NativeWindowHandle or 0)
+        title = (w.Name or query).strip()
+        if hwnd:
+            try:
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        return True, hwnd, title
+
+
 def snapshot_elements(
     *,
     hint: str | None = None,

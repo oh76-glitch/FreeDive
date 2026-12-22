@@ -38,7 +38,7 @@ from freefall.telemetry import Telemetry
 from freefall.types import Frame
 
 from .config_store import AppSettings
-from .fast_planner import FastOllamaPlanner
+from .fast_planner import FastOllamaPlanner, is_complex_task
 from .uia_bridge import (
     UIElementInfo,
     act_on_element,
@@ -508,8 +508,9 @@ class FreeDiveEngine:
         self.on_log(f"Starting ({mode}): {task_text}")
 
         # 0. FAST EXACT UIA PATH (0.1–0.4s): maximize/minimize/focus windows, named buttons/tabs/bookmarks, search!
-        # Works WITHOUT moving the user's physical mouse and WITHOUT waiting 20s for random pixel guessing.
-        if not guide:
+        # Skipped for multi-step complex tasks so they run the full Plan-and-Execute loop instead of stopping after step 1.
+        complex_task = (not guide) and is_complex_task(task_text)
+        if not guide and not complex_task:
             try:
                 fast_res = await asyncio.to_thread(
                     try_fast_uia_task,
@@ -600,8 +601,8 @@ class FreeDiveEngine:
                 confirmations=self.settings.confirmations,
             )
 
-            # Check FreeDive's built-in instant grammar FIRST (<50ms, zero Ollama call!)
-            intent = None if guide else instant.match(
+            # Check FreeDive's built-in instant grammar FIRST (<50ms, zero Ollama call!) — skipped for multi-step tasks
+            intent = None if (guide or complex_task) else instant.match(
                 instant_query,
                 platform="windows",
                 last_scroll=self._last_scroll,
@@ -655,13 +656,13 @@ class FreeDiveEngine:
                     self._busy = False
                 return
 
-            async def _get_fast_elements(frame: Frame, disp):
+            async def _get_fast_elements(frame: Frame, disp, cur_hwnd: int = 0):
                 if guide:
                     return None, "", 0
                 try:
                     table, infos, win = await asyncio.to_thread(
                         snapshot_elements,
-                        fallback_hwnd=target_hwnd,
+                        fallback_hwnd=cur_hwnd or target_hwnd,
                         frame_seq=frame.seq,
                         frame_w=frame.width,
                         frame_h=frame.height,
@@ -701,7 +702,8 @@ class FreeDiveEngine:
                     guide=guide,
                     get_elements=_get_fast_elements,
                     target_hwnd=target_hwnd,
-                    max_turns=5,
+                    on_state=self.on_state,
+                    on_step=self.on_step,
                 )
                 if status == "done":
                     self.on_state("done", "Done")
