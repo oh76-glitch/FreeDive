@@ -42,12 +42,14 @@ from .config_store import AppSettings
 from .fast_planner import FastOllamaPlanner, is_complex_task
 from .watcher import ScreenWatcher
 from .uia_bridge import (
+    ScreenContext,
     UIElementInfo,
     act_on_element,
     bg_click_point,
     bg_scroll_point,
     bg_type_hwnd,
     snapshot_elements,
+    snapshot_elements_with_context,
     try_fast_uia_task,
 )
 from .win_helpers import copy_to_clipboard, ensure_ollama_running, focus_hwnd, open_target
@@ -597,6 +599,8 @@ class FreeDiveEngine:
             (r"\byou\s+tube\b", "YouTube"),
             (r"\bnote\s+pad\b", "Notepad"),
             (r"\bmicrosoft\s+world\b", "Microsoft Word"),
+            (r"\blisterface\b", "MrBeast"),
+            (r"\bmister\s+beast\b", "MrBeast"),
             (r"^(?:أفتح|افتح)\s+(?:جوجل|قوقل)\s+(?:كران|كروم)$", "open Google Chrome"),
             (r"^(?:أفتح|افتح)\s+(?:يوتيوب|اليوتيوب)$", "open YouTube"),
             (r"^(?:أفتح|افتح)\s+(?:جوجل|قوقل)$", "open Google"),
@@ -657,6 +661,32 @@ class FreeDiveEngine:
             return
 
         # 0. FAST EXACT UIA & INSTANT APP/SITE LAUNCH PATH (0.1–0.3s)
+        # 00. Direct YouTube / Google search shortcut ("go on YouTube and search X", "search YouTube for X")
+        m_yt_q = _re.match(
+            r"^(?:(?:go\s+(?:on|to)|open)\s+youtube\s+(?:and\s+)?(?:search(?:\s+for)?|look\s+(?:up|for)|find)\s+|"
+            r"(?:search|find)\s+(?:on\s+)?youtube\s+(?:for\s+)?)(.+)$",
+            clean_cmd,
+            _re.I,
+        )
+        if m_yt_q and not guide and not _re.search(r"\b(?:and\s+(?:play|click|open|watch)|then)\b", m_yt_q.group(1), _re.I):
+            yt_q = m_yt_q.group(1).replace('"', "").replace("'", "").strip()
+            if yt_q:
+                from urllib.parse import quote_plus
+                from .win_helpers import open_url_in_chrome
+
+                yt_url = f"https://www.youtube.com/results?search_query={quote_plus(yt_q)}"
+                if live:
+                    await asyncio.to_thread(open_url_in_chrome, yt_url)
+                msg = f'Searched YouTube for "{yt_q}".'
+                self._record_recent(norm_task, msg)
+                self.on_step(msg if live else f'Would search YouTube for "{yt_q}" (dry-run)', "done", 0.15)
+                if live:
+                    self.on_say(msg)
+                self.on_state("done", "Done")
+                self.on_task_done("done", msg)
+                self._busy = False
+                return
+
         # Skipped for multi-step complex tasks so they run the full Plan-and-Execute loop instead of stopping after step 1.
         complex_task = (not guide) and is_complex_task(norm_task)
         if not guide and not complex_task:
@@ -844,10 +874,10 @@ class FreeDiveEngine:
 
             async def _get_fast_elements(frame: Frame, disp, cur_hwnd: int = 0):
                 if guide:
-                    return None, "", 0
+                    return None, "", 0, ScreenContext()
                 try:
-                    table, infos, win = await asyncio.to_thread(
-                        snapshot_elements,
+                    table, infos, win, ctx = await asyncio.to_thread(
+                        snapshot_elements_with_context,
                         fallback_hwnd=cur_hwnd or target_hwnd,
                         frame_seq=frame.seq,
                         frame_w=frame.width,
@@ -857,24 +887,23 @@ class FreeDiveEngine:
                         disp_w=disp.width_pt,
                         disp_h=disp.height_pt,
                         limit=36,
-                        budget_s=0.35,
+                        budget_s=0.42,
                     )
-                    win_title = ""
+                    win_title = ctx.window_title
                     win_hwnd = 0
                     if win is not None:
                         try:
-                            win_title = (win.Name or "").strip()
                             win_hwnd = int(win.NativeWindowHandle or 0)
                         except Exception:
                             pass
                     if table is not None and infos:
                         uia_elements.clear()
                         uia_elements.update(infos)
-                        return table, win_title, win_hwnd
-                    return None, win_title, win_hwnd
+                        return table, win_title, win_hwnd, ctx
+                    return None, win_title, win_hwnd, ctx
                 except Exception:
                     pass
-                return None, "", 0
+                return None, "", 0, ScreenContext()
 
             model_name = self.settings.provider.split(":", 1)[1].strip()
             recent_ctx = self._get_recent_context()

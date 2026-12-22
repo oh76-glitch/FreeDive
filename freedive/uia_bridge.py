@@ -335,6 +335,32 @@ def focus_window_by_name(query: str) -> tuple[bool, int, str]:
         return True, hwnd, title
 
 
+@dataclass
+class ScreenContext:
+    window_title: str = ""
+    url: str = ""
+    tabs: list[str] = None  # type: ignore[assignment]
+    visible_text: list[str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.tabs is None:
+            self.tabs = []
+        if self.visible_text is None:
+            self.visible_text = []
+
+    def format_compact(self) -> str:
+        lines: list[str] = []
+        if self.window_title:
+            lines.append(f"Window: {self.window_title[:90]}")
+        if self.url:
+            lines.append(f"Current URL/File: {self.url[:130]}")
+        if self.tabs:
+            lines.append("Open tabs: " + " | ".join(t[:36] for t in self.tabs[:8]))
+        if self.visible_text:
+            lines.append("Visible on screen: " + " · ".join(t[:60] for t in self.visible_text[:16]))
+        return "\n".join(lines)
+
+
 def snapshot_elements(
     *,
     hint: str | None = None,
@@ -349,27 +375,87 @@ def snapshot_elements(
     limit: int = 90,
     budget_s: float = 0.9,
 ) -> tuple[ElementTable | None, dict[int, UIElementInfo], Any]:
-    """Walk the target window's UIA tree and build both a Freefall ElementTable and actionable UIElementInfo map."""
+    """Walk the target window's UIA tree and build ElementTable, UIElementInfo map, and live ScreenContext."""
+    table, infos, win, _ctx = snapshot_elements_with_context(
+        hint=hint,
+        fallback_hwnd=fallback_hwnd,
+        frame_seq=frame_seq,
+        frame_w=frame_w,
+        frame_h=frame_h,
+        disp_x=disp_x,
+        disp_y=disp_y,
+        disp_w=disp_w,
+        disp_h=disp_h,
+        limit=limit,
+        budget_s=budget_s,
+    )
+    return table, infos, win
+
+
+def snapshot_elements_with_context(
+    *,
+    hint: str | None = None,
+    fallback_hwnd: int = 0,
+    frame_seq: int = 1,
+    frame_w: int = 960,
+    frame_h: int = 540,
+    disp_x: float = 0.0,
+    disp_y: float = 0.0,
+    disp_w: float = 1920.0,
+    disp_h: float = 1080.0,
+    limit: int = 90,
+    budget_s: float = 0.45,
+) -> tuple[ElementTable | None, dict[int, UIElementInfo], Any, ScreenContext]:
+    """Single-pass UIA walk extracting BOTH actionable controls AND live screen context (URL, tabs, visible text)."""
     with auto.UIAutomationInitializerInThread():
         win = find_target_window(hint=hint, fallback_hwnd=fallback_hwnd)
         if win is None:
-            return None, {}, None
+            return None, {}, None, ScreenContext()
 
         win_hwnd = int(win.NativeWindowHandle or 0)
+        win_title = (win.Name or "").strip()
+        ctx = ScreenContext(window_title=win_title)
         t0 = time.perf_counter()
         infos: dict[int, UIElementInfo] = {}
         el_dict: dict[int, dict[str, Any]] = {}
         seen: set[tuple[str, str, int, int]] = set()
+        seen_texts: set[str] = set()
         next_n = 1
 
         def walk(ctrl, depth: int = 0) -> None:
             nonlocal next_n
-            if next_n > limit or depth > 18 or (time.perf_counter() - t0) > budget_s:
+            if depth > 18 or (time.perf_counter() - t0) > budget_s:
                 return
             try:
                 ct = ctrl.ControlTypeName
-                if ct in _ACTIONABLE_TYPES and not ctrl.IsOffscreen and not _is_password(ctrl):
-                    nm = " ".join((ctrl.Name or "").split())[:100]
+                offscreen = bool(ctrl.IsOffscreen)
+                raw_nm = " ".join((ctrl.Name or "").split())
+                if not offscreen and raw_nm and not _is_noisy_element(raw_nm):
+                    # Collect live browser tabs
+                    if ct == "TabItemControl" and len(ctx.tabs) < 10 and raw_nm[:45] not in ctx.tabs:
+                        ctx.tabs.append(raw_nm[:45])
+                    # Collect current browser URL / file path from Address bar
+                    if ct == "EditControl" and not ctx.url and "address" in raw_nm.lower():
+                        try:
+                            vp = ctrl.GetValuePattern()
+                            if vp is not None and vp.Value:
+                                ctx.url = " ".join(str(vp.Value).split())[:140]
+                        except Exception:
+                            pass
+                    # Collect visible readable screen text / headings / links / document snippets
+                    if (
+                        ct in ("TextControl", "HyperlinkControl", "HeadingControl", "DocumentControl")
+                        and len(raw_nm) >= 3
+                        and len(ctx.visible_text) < 20
+                    ):
+                        snippet = raw_nm[:80]
+                        low_s = snippet.lower()
+                        if low_s not in seen_texts and not low_s.startswith(("minimize", "maximize", "close")):
+                            seen_texts.add(low_s)
+                            ctx.visible_text.append(snippet)
+
+                if next_n <= limit and ct in _ACTIONABLE_TYPES and not offscreen and not _is_password(ctrl):
+                    nm = raw_nm[:100]
                     r = ctrl.BoundingRectangle
                     rw, rh = int(r.width()), int(r.height())
                     if rw >= 6 and rh >= 6 and nm and not _is_noisy_element(nm):
@@ -430,11 +516,10 @@ def snapshot_elements(
                 pass
             try:
                 for ch in ctrl.GetChildren():
-                    # Skip Chrome's static Bookmarks toolbar so web-page controls & videos get the top slots
                     if (ch.Name or "").strip().lower() == "bookmarks":
                         continue
                     walk(ch, depth + 1)
-                    if next_n > limit or (time.perf_counter() - t0) > budget_s:
+                    if (time.perf_counter() - t0) > budget_s:
                         return
             except Exception:
                 pass
@@ -447,7 +532,7 @@ def snapshot_elements(
             height=frame_h,
             elements=el_dict,
         )
-        return table, infos, win
+        return table, infos, win, ctx
 
 
 def act_on_element(info: UIElementInfo, verb: str, text: str = "", press_enter: bool = False) -> tuple[bool, str]:
@@ -690,8 +775,9 @@ def try_fast_uia_task(
             }
 
         # 1. Window management: maximize / minimize / restore / switch to <app>
+        # Skip when the user explicitly asks to switch to a browser "tab" (handled by clicking the TabItem below!).
         m = _WIN_CMD_RE.match(clean)
-        if m:
+        if m and not clean.lower().endswith(" tab"):
             verb = m.group(1).lower()
             target_name = m.group(2).strip()
             hint = None if target_name.lower() in ("this", "it", "current", "active", "screen") else target_name

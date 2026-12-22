@@ -170,33 +170,34 @@ def is_complex_task(task_text: str) -> bool:
 
 # --- Prompts (constant prefixes -> 100% Ollama KV-cache hits!) ---
 
-DECOMPOSER_SYSTEM_PROMPT = """Break a Windows task into 2 to 5 short numbered steps (1. ..., 2. ...). No markdown or prose.
+DECOMPOSER_SYSTEM_PROMPT = """Break a Windows task into 2 to 4 short numbered steps (1. ..., 2. ...). No markdown or prose.
 Rules:
-- Understand casual or slightly misheard human speech (infer what the user really meant).
-- Only include steps the user actually asked for (never add closing apps or Task Manager unless asked).
-- Use direct actions like "Open https://youtube.com" or "Open Notepad" (never "Press Win+S")."""
+- Read the Current Screen Context (Window, URL/File, Open tabs, Visible text) FIRST to understand what the user is already looking at!
+- If an app/site is already in Open tabs, switch to that tab instead of reopening it.
+- For searching YouTube or Google, write "Search YouTube for <query>" or "Search Google for <query>" in 1 step (NEVER "Open youtube.com, click search bar, type...").
+- Only include steps the user actually asked for."""
 
-UIA_SYSTEM_PROMPT = """You are FreeDive, a Skydive-class Windows AI assistant powered by autonomous OS tools and UI Automation.
-Always start with ONE concise `think:` line (max 12 words), then emit 1 command (or a short same-window keyboard sequence like `press f`, `press k`, `repeat 12 press l`). No markdown.
+UIA_SYSTEM_PROMPT = """You are FreeDive, a Skydive-class Windows AI assistant that ALWAYS reads what is currently on the user's screen (Window, Current URL/File, Open tabs, Visible on screen, UI) to infer what the user is trying to do.
+Always start with ONE concise `think:` line (max 14 words) explaining what you see on screen and what the user wants, then emit 1 command (or a short same-window keyboard sequence like `press f`, `press k`, `repeat 12 press l`). No markdown.
 
 Commands:
-think: short reasoning (max 12 words)
+think: what's on screen + what user wants (max 14 words)
 press #N              (click element #N ONLY if its exact quoted name in UI matches — NO extra words after #N)
-type #N "text"        (type into text field #N; search/address bars auto-press Enter)
+type #N "text"        (type into a page text field #N; NEVER type YouTube searches into Chrome's "Address and search bar" — use `youtube_search`!)
 type "text"           (type into currently focused editor/field)
 press KEY             (return, tab, escape, space, k, f, m, c, l, j, left, right, up, down, win+up, win+down, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+left, alt+right, f5, alt+f4)
 repeat N press KEY    (repeat key N times, max 25 — e.g. `repeat 12 press l` skips +2 minutes on YouTube!)
 open "AppFileOrURL"   (autonomously finds & launches ANY installed Windows app, file, folder, or https:// URL!)
-youtube_search "q"    (jump directly to YouTube search results in 1 step)
-web_search "q"        (jump directly to Google search results in 1 step)
+youtube_search "q"    (jump directly to YouTube search results in Chrome in 1 step — ALWAYS prefer this over Chrome's address bar!)
+web_search "q"        (jump directly to Google search results in Chrome in 1 step!)
 scroll_find "text"    (scroll down until "text" appears)
 focus "WindowName"    (switch to an open window)
-run_ps "command"      (run a safe PowerShell command to find files/paths, inspect system, create files/folders, control volume; output is returned next turn!)
+run_ps "command"      (run a safe PowerShell command to read files/paths, inspect system, create files/folders, control volume; output returns next turn!)
 scroll 500 500 0 360  (positive=down, negative=up)
 wait 1000             (wait ms)
 note "fact"           (save fact to Memory)
 say "reply"           (speak/answer user naturally)
-need_vision           (use when you must SEE the screen: video thumbnails, images, icons, visual layout)
+need_vision           (use when you must SEE the pixels: video thumbnails, PDF pages, images, icons, visual questions)
 done "brief feedback" (emit ONLY after you actually completed the goal — NEVER claim done if a previous attempt FAILED!)
 
 Key Windows & YouTube shortcuts you know:
@@ -204,10 +205,10 @@ Key Windows & YouTube shortcuts you know:
 - Windows: `win+up` = maximize window, `alt+f4` = close window, `ctrl+l` = browser URL bar.
 
 Rules:
+- ALWAYS use Window, Current URL/File, Open tabs, and Visible on screen to understand ambiguous pronouns ("this", "it", "that file", "switch to YouTube", "summarize this") and repair slight voice-transcription slips!
+- If the user asks about a PDF, image, video, or page content not fully shown in Visible on screen, emit `need_vision` (or `run_ps` to read a local file!) so you actually inspect it instead of guessing.
 - If the user says you didn't do something or a previous step FAILED, DO NOT claim "already done" — actually perform the action now!
-- If the user is chatting, greeting you, checking the mic, or asking a question: reply naturally with `say "..."` then `done "answered"`.
-- NEVER repeat anything listed in "Already completed". Move to the next unfinished step or emit `done "..."`.
-- NEVER guess a random `#N`. If a button/video isn't clearly in UI:, output `need_vision`."""
+- NEVER repeat anything in "Already completed". Move to the next unfinished step or emit `done "..."`."""
 
 VISION_SYSTEM_PROMPT = """You are FreeDive, a smart Windows assistant using the screenshot (0-1000 grid: 0,0 top-left, 1000,1000 bottom-right).
 Start with ONE short `think:` line (max 14 words), then output ONE command (or `type "text"` + `press return`). No markdown.
@@ -575,14 +576,14 @@ class FastOllamaPlanner:
         model: str,
         task_text: str,
         language: str = "en",
-        active_window: str = "",
+        screen_summary: str = "",
         recent_context: list[str] | None = None,
     ) -> list[str]:
         parts: list[str] = []
         if language not in ("", "en"):
             parts.append(_language_hint(language))
-        if active_window:
-            parts.append(f"Current window: {active_window[:80]}")
+        if screen_summary:
+            parts.append(screen_summary)
         if recent_context:
             parts.append("Recent conversation:\n" + "\n".join(recent_context[-2:]))
         parts.append(f"Task: {task_text}")
@@ -1047,17 +1048,30 @@ class FastOllamaPlanner:
         self.last_metrics = {}
         self.last_plan = []
 
-        # --- Fast Text-Only Decomposition (~0.4s) for Complex Multi-Step Tasks ---
+        # Grab initial live screen context BEFORE decomposing so the planner sees URL, tabs, and visible text!
+        init_frame, init_jpeg, init_disp, init_sig = await asyncio.to_thread(
+            self._grabber.grab_with_sig, vision_edge, 65, target_hwnd
+        )
+        init_el = await get_elements(init_frame, init_disp, target_hwnd)
+        if isinstance(init_el, tuple) and len(init_el) == 4:
+            init_table, init_win_title, init_win_hwnd, init_ctx = init_el
+        elif isinstance(init_el, tuple) and len(init_el) == 3:
+            init_table, init_win_title, init_win_hwnd = init_el
+            init_ctx = None
+        else:
+            init_table, init_win_title, init_win_hwnd, init_ctx = init_el, "", 0, None
+
+        # --- Fast Text-Only Decomposition (~0.4s) with Live Screen Context ---
         if complex_mode:
             if on_state:
                 on_state("thinking", "Planning steps…")
-            active_title = _hwnd_title(target_hwnd)
+            scr_sum = init_ctx.format_compact() if init_ctx is not None else (f"Window: {init_win_title}" if init_win_title else "")
             plan = await self._decompose_task(
                 client=client,
                 model=model,
                 task_text=task_text,
                 language=language,
-                active_window=active_title,
+                screen_summary=scr_sum,
                 recent_context=recent_context,
             )
             self.last_plan = list(plan)
@@ -1074,14 +1088,22 @@ class FastOllamaPlanner:
                 on_state("working", f"Step {min(turn, len(plan))}/{len(plan)}…")
 
             t_turn = time.perf_counter()
-            frame, jpeg, disp, cur_sig = await asyncio.to_thread(
-                self._grabber.grab_with_sig, vision_edge, 65, target_hwnd
-            )
-            el_res = await get_elements(frame, disp, target_hwnd)
-            if isinstance(el_res, tuple):
-                table, win_title, win_hwnd = el_res
+            if turn == 1:
+                # Reuse the fresh Turn 1 capture we just took (saves ~350ms!)
+                frame, jpeg, disp, cur_sig = init_frame, init_jpeg, init_disp, init_sig
+                table, win_title, win_hwnd, screen_ctx = init_table, init_win_title, init_win_hwnd, init_ctx
             else:
-                table, win_title, win_hwnd = el_res, "", 0
+                frame, jpeg, disp, cur_sig = await asyncio.to_thread(
+                    self._grabber.grab_with_sig, vision_edge, 65, target_hwnd
+                )
+                el_res = await get_elements(frame, disp, target_hwnd)
+                if isinstance(el_res, tuple) and len(el_res) == 4:
+                    table, win_title, win_hwnd, screen_ctx = el_res
+                elif isinstance(el_res, tuple) and len(el_res) == 3:
+                    table, win_title, win_hwnd = el_res
+                    screen_ctx = None
+                else:
+                    table, win_title, win_hwnd, screen_ctx = el_res, "", 0, None
 
             # Follow target window across monitors automatically
             if win_hwnd and win_hwnd != target_hwnd and not _is_own_window(win_hwnd):
@@ -1093,7 +1115,9 @@ class FastOllamaPlanner:
                 if disp2.display_id != disp.display_id:
                     frame, jpeg, disp, cur_sig = frame2, jpeg2, disp2, sig2
                     el_res = await get_elements(frame, disp, target_hwnd)
-                    if isinstance(el_res, tuple):
+                    if isinstance(el_res, tuple) and len(el_res) == 4:
+                        table, win_title, win_hwnd, screen_ctx = el_res
+                    elif isinstance(el_res, tuple) and len(el_res) == 3:
                         table, win_title, win_hwnd = el_res
 
             # --- Visual Change Verification (in live mode) ---
@@ -1121,7 +1145,11 @@ class FastOllamaPlanner:
                 parts: list[str] = []
                 if language not in ("", "en"):
                     parts.append(lang_hint)
-                if win_title:
+                if screen_ctx is not None:
+                    sc_txt = screen_ctx.format_compact()
+                    if sc_txt:
+                        parts.append(sc_txt)
+                elif win_title:
                     parts.append(f"Window: {win_title[:90]}")
                 if open_wins:
                     parts.append("Open windows: " + ", ".join(t[:32] for _h, t in open_wins))
