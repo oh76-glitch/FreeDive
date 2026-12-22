@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "freedive"
+version = "0.1.0"
+description = "Ultra-fast local voice & vision desktop agent for Windows with its own coral cursor and 2-stage UIA + vision planner."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "freefall[voice,local-stt]",
+    "pystray>=0.19.5",
+    "uiautomation>=2.0.29",
+    "comtypes>=1.5.0",
+    "mss>=9.0",
+    "pillow>=10.0",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+freedive = "freedive.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["freedive*"]
+
+[tool.setuptools.package-data]
+freedive = ["*.ico"]

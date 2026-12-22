@@ -1,0 +1,596 @@
+"""Windows platform helpers: click-through overlays, capture exclusion, open, TTS, push-to-talk, mic."""
+
+from __future__ import annotations
+
+import ctypes
+import glob
+import math
+import os
+import queue
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from PIL import Image, ImageDraw
+
+user32 = ctypes.windll.user32
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+VK_CONTROL = 0x11
+VK_SHIFT = 0x10
+VK_MENU = 0x12  # Alt
+VK_SPACE = 0x20
+VK_ESCAPE = 0x1B
+
+
+def ensure_dpi_aware() -> None:
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
+def exclude_from_capture(hwnd: int) -> None:
+    """Make a window visible to the user but invisible to screen capture (Win10 2004+/Win11)."""
+    try:
+        user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+    except Exception:
+        pass
+
+
+def make_click_through(hwnd: int, *, click_through: bool = True, tool_window: bool = True) -> None:
+    try:
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        style |= WS_EX_LAYERED | WS_EX_NOACTIVATE
+        if tool_window:
+            style |= WS_EX_TOOLWINDOW
+        if click_through:
+            style |= WS_EX_TRANSPARENT
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+    except Exception:
+        pass
+
+
+def get_cursor_pos() -> tuple[int, int]:
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    pt = POINT()
+    if user32.GetCursorPos(ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return 0, 0
+
+
+def get_foreground_hwnd() -> int:
+    try:
+        return int(user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def focus_hwnd(hwnd: int) -> None:
+    if not hwnd:
+        return
+    try:
+        if user32.IsWindow(hwnd):
+            user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def get_work_area() -> tuple[int, int, int, int]:
+    """Return (left, top, right, bottom) of the primary monitor work area (excluding taskbar)."""
+
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
+
+    rect = RECT()
+    SPI_GETWORKAREA = 0x0030
+    if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+        return rect.left, rect.top, rect.right, rect.bottom
+    return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1) - 48
+
+
+def create_tray_icon_image(size: int = 64, color: str = "#F06A3E") -> Image.Image:
+    """Draw the iconic Freefall coral teardrop icon for the Windows system tray."""
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    s = size / 64.0
+    # Teardrop / pointer tilted top-left matching FreeDive's brand mark
+    pts = [
+        (10 * s, 10 * s),
+        (46 * s, 21 * s),
+        (53 * s, 32 * s),
+        (52 * s, 45 * s),
+        (44 * s, 54 * s),
+        (31 * s, 54 * s),
+        (21 * s, 46 * s),
+    ]
+    # Soft white outline + coral fill
+    draw.polygon(pts, fill=color, outline="#FFFFFF")
+    # Smooth round bottom-right bulb
+    draw.ellipse([21 * s, 21 * s, 54 * s, 54 * s], fill=color, outline="#FFFFFF", width=max(2, int(3 * s)))
+    # Top-left pointed beak over the circle
+    beak = [(9 * s, 9 * s), (43 * s, 21 * s), (22 * s, 43 * s)]
+    draw.polygon(beak, fill=color)
+    draw.line([(9 * s, 9 * s), (42 * s, 21 * s)], fill="#FFFFFF", width=max(2, int(3 * s)))
+    draw.line([(9 * s, 9 * s), (22 * s, 42 * s)], fill="#FFFFFF", width=max(2, int(3 * s)))
+    # Subtle warm highlight dot
+    draw.ellipse([25 * s, 25 * s, 35 * s, 35 * s], fill="#FF9873")
+    return img
+
+
+# ---------------------------------------------------------------------------
+# Windows `open` & `copy` implementation for FreeDive's Executor
+# ---------------------------------------------------------------------------
+
+_KNOWN_FOLDERS = {
+    "downloads": lambda: Path.home() / "Downloads",
+    "documents": lambda: Path.home() / "Documents",
+    "desktop": lambda: Path.home() / "Desktop",
+    "pictures": lambda: Path.home() / "Pictures",
+    "photos": lambda: Path.home() / "Pictures",
+    "videos": lambda: Path.home() / "Videos",
+    "music": lambda: Path.home() / "Music",
+    "home": lambda: Path.home(),
+}
+
+_KNOWN_APPS = {
+    "notepad": "notepad.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "paint": "mspaint.exe",
+    "explorer": "explorer.exe",
+    "file explorer": "explorer.exe",
+    "files": "explorer.exe",
+    "cmd": "cmd.exe",
+    "command prompt": "cmd.exe",
+    "powershell": "powershell.exe",
+    "terminal": "wt.exe",
+    "windows terminal": "wt.exe",
+    "task manager": "taskmgr.exe",
+    "settings": "ms-settings:",
+    "snipping tool": "ms-screenclip:",
+    "clock": "ms-clock:",
+    "calendar": "outlookcal:",
+    "store": "ms-windows-store:",
+    "microsoft store": "ms-windows-store:",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    "google chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "chatgpt": "https://chatgpt.com",
+    "firefox": "firefox",
+    "brave": "brave",
+    "vscode": "code",
+    "vs code": "code",
+    "visual studio code": "code",
+    "spotify": "spotify:",
+    "discord": "discord:",
+    "word": "winword",
+    "excel": "excel",
+    "powerpoint": "powerpnt",
+    "outlook": "outlook",
+}
+
+_DOMAIN_RE = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"(?:com|org|net|io|dev|ai|app|co|edu|gov|gg|me|tv|uk|de|fr|es|jp|ca|au|in|run|xyz|so|sh)(?:/.*)?$",
+    re.I,
+)
+
+
+def _find_start_menu_shortcut(name: str) -> str | None:
+    target = name.lower().strip()
+    roots = [
+        Path(os.environ.get("ProgramData", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs",
+        Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
+    ]
+    partial: str | None = None
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for lnk in glob.glob(str(root / "**" / "*.lnk"), recursive=True):
+            stem = Path(lnk).stem.lower()
+            if stem == target:
+                return lnk
+            if target in stem and partial is None:
+                partial = lnk
+    return partial
+
+
+def open_target(raw: str) -> tuple[bool, str, str]:
+    """Open an app, folder, or web/mail URL on Windows.
+
+    Returns (ok, kind_or_error, opened_label).
+    """
+    target = (raw or "").strip().rstrip(".")
+    if not target:
+        return False, "empty target", ""
+
+    low = target.lower()
+
+    # 1. Explicit web / mailto links
+    if low.startswith(("https://", "http://", "mailto:")):
+        try:
+            os.startfile(target)
+            kind = "draft" if low.startswith("mailto:") else "url"
+            return True, kind, target
+        except Exception as exc:
+            return False, f"could not open link: {exc}", target
+
+    # 2. Bare domain like github.com or youtube.com/watch
+    if " " not in target and _DOMAIN_RE.match(target):
+        url = "https://" + target
+        try:
+            os.startfile(url)
+            return True, "url", url
+        except Exception as exc:
+            return False, f"could not open {url}: {exc}", url
+
+    # 3. Known folders ("Downloads", "the Downloads folder", etc.)
+    cleaned_folder = re.sub(r"^(?:the\s+)?(.+?)(?:\s+folder)?$", r"\1", low).strip()
+    if cleaned_folder in _KNOWN_FOLDERS:
+        folder = _KNOWN_FOLDERS[cleaned_folder]()
+        if folder.exists():
+            os.startfile(str(folder))
+            return True, "folder", str(folder)
+
+    # 4. Existing file/folder path
+    if (":" in target or "\\" in target) and Path(target).exists():
+        os.startfile(target)
+        return True, "folder" if Path(target).is_dir() else "app", target
+
+    # 5. Known Windows apps / URI schemes
+    if low in _KNOWN_APPS:
+        cmd = _KNOWN_APPS[low]
+        try:
+            os.startfile(cmd)
+            return True, "app", target
+        except Exception:
+            exe = shutil.which(cmd)
+            if exe:
+                subprocess.Popen([exe], creationflags=subprocess.DETACHED_PROCESS)
+                return True, "app", target
+
+    # 6. Start Menu shortcut match
+    lnk = _find_start_menu_shortcut(target)
+    if lnk:
+        try:
+            os.startfile(lnk)
+            return True, "app", Path(lnk).stem
+        except Exception as exc:
+            return False, f"could not open {Path(lnk).stem}: {exc}", target
+
+    # 7. Executable on PATH
+    exe = shutil.which(target) or shutil.which(target + ".exe")
+    if exe:
+        try:
+            subprocess.Popen([exe], creationflags=subprocess.DETACHED_PROCESS)
+            return True, "app", target
+        except Exception as exc:
+            return False, f"could not launch {target}: {exc}", target
+
+    return False, f"could not find app or folder '{target}' on Windows", target
+
+
+def copy_to_clipboard(text: str) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            ["clip.exe"],
+            input=text.encode("utf-16le"),
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=5,
+        )
+        return proc.returncode == 0, "" if proc.returncode == 0 else "clip.exe failed"
+    except Exception as exc:
+        return False, str(exc)
+
+
+# ---------------------------------------------------------------------------
+# Ollama auto-starter
+# ---------------------------------------------------------------------------
+
+
+def is_ollama_running(host: str = "127.0.0.1", port: int = 11434) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.6):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_ollama_running(wait_s: float = 15.0) -> bool:
+    if is_ollama_running():
+        return True
+    exe = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama app.exe"
+    if exe.is_file():
+        try:
+            os.startfile(str(exe))
+        except Exception:
+            pass
+    else:
+        cli = shutil.which("ollama")
+        if cli:
+            try:
+                subprocess.Popen([cli, "serve"], creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception:
+                pass
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        if is_ollama_running():
+            return True
+        time.sleep(0.4)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Local Windows TTS (zero API key, instant cancel)
+# ---------------------------------------------------------------------------
+
+
+class LocalSpeaker:
+    """Speaks short replies using Windows built-in SAPI SpeechSynthesizer."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._q: queue.Queue[str | None] = queue.Queue()
+        self._enabled = True
+        self._thread = threading.Thread(target=self._worker, daemon=True, name="freefall-tts")
+        self._thread.start()
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None:
+        self._enabled = bool(value)
+        if not self._enabled:
+            self.stop()
+
+    def speak(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not self._enabled or not clean:
+            return
+        self.stop()
+        self._q.put(clean[:450])
+
+    def stop(self) -> None:
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        with self._lock:
+            if self._proc and self._proc.poll() is None:
+                try:
+                    self._proc.terminate()
+                except Exception:
+                    pass
+                self._proc = None
+
+    def _worker(self) -> None:
+        ps_script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            "$s.Rate = 1; "
+            "$s.Speak($env:FREEFALL_TTS_TEXT)"
+        )
+        while True:
+            text = self._q.get()
+            if text is None:
+                break
+            if not self._enabled:
+                continue
+            env = os.environ.copy()
+            env["FREEFALL_TTS_TEXT"] = text
+            try:
+                proc = subprocess.Popen(
+                    ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+                    env=env,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                with self._lock:
+                    self._proc = proc
+                proc.wait()
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._proc = None
+
+
+# ---------------------------------------------------------------------------
+# Global Push-to-Talk Hotkey + Esc-twice monitor
+# ---------------------------------------------------------------------------
+
+
+def _key_down(vk: int) -> bool:
+    return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+class PushToTalkMonitor:
+    """Polls global hotkey state cleanly without swallowing keyboard input."""
+
+    def __init__(
+        self,
+        hotkey: str,
+        on_start: Callable[[], None],
+        on_stop: Callable[[], None],
+        on_double_esc: Callable[[], None] | None = None,
+    ) -> None:
+        self.hotkey = hotkey
+        self.on_start = on_start
+        self.on_stop = on_stop
+        self.on_double_esc = on_double_esc
+        self._stop_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active = False
+        self._held_since = 0.0
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_evt.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="freefall-ptt")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+
+    def _combo_pressed(self) -> bool:
+        hk = self.hotkey.lower()
+        if hk == "ctrl+shift+space":
+            return _key_down(VK_CONTROL) and _key_down(VK_SHIFT) and _key_down(VK_SPACE)
+        if hk == "alt+space":
+            return _key_down(VK_MENU) and _key_down(VK_SPACE)
+        # default: ctrl+space (without Alt)
+        return _key_down(VK_CONTROL) and _key_down(VK_SPACE) and not _key_down(VK_MENU)
+
+    def _loop(self) -> None:
+        esc_was_down = False
+        last_esc_t = 0.0
+        while not self._stop_evt.is_set():
+            now = time.monotonic()
+            # Double-Esc kill switch (even while idle/listening/speaking)
+            esc_down = _key_down(VK_ESCAPE)
+            if esc_down and not esc_was_down:
+                if now - last_esc_t <= 0.85:
+                    last_esc_t = 0.0
+                    if self.on_double_esc:
+                        try:
+                            self.on_double_esc()
+                        except Exception:
+                            pass
+                else:
+                    last_esc_t = now
+            esc_was_down = esc_down
+
+            pressed = self._combo_pressed()
+            if pressed:
+                if not self._active:
+                    if self._held_since == 0.0:
+                        self._held_since = now
+                    elif now - self._held_since >= 0.14:
+                        self._active = True
+                        try:
+                            self.on_start()
+                        except Exception:
+                            pass
+            else:
+                self._held_since = 0.0
+                if self._active:
+                    self._active = False
+                    try:
+                        self.on_stop()
+                    except Exception:
+                        pass
+            time.sleep(0.03)
+
+
+# ---------------------------------------------------------------------------
+# Live Microphone Recorder with real-time RMS level
+# ---------------------------------------------------------------------------
+
+
+class MicRecorder:
+    """Records 16 kHz mono PCM16 audio while push-to-talk is held."""
+
+    def __init__(self, on_level: Callable[[float], None] | None = None, rate: int = 16000) -> None:
+        self.on_level = on_level
+        self.rate = rate
+        self._chunks: list[bytes] = []
+        self._stream = None
+        self._lock = threading.Lock()
+        self._recording = False
+
+    @property
+    def recording(self) -> bool:
+        return self._recording
+
+    def start(self) -> tuple[bool, str]:
+        with self._lock:
+            if self._recording:
+                return True, ""
+            try:
+                import numpy as np
+                import sounddevice as sd
+            except Exception as exc:
+                return False, f"Microphone library unavailable: {exc}"
+
+            self._chunks = []
+
+            def _cb(indata, frames, time_info, status):
+                pcm = bytes(indata)
+                self._chunks.append(pcm)
+                if self.on_level:
+                    try:
+                        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                        rms = float(math.sqrt(float(np.mean(samples * samples)))) if samples.size else 0.0
+                        level = min(1.0, rms * 9.0)
+                        self.on_level(level)
+                    except Exception:
+                        pass
+
+            try:
+                self._stream = sd.RawInputStream(
+                    samplerate=self.rate,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=1024,
+                    callback=_cb,
+                )
+                self._stream.start()
+                self._recording = True
+                return True, ""
+            except Exception as exc:
+                self._stream = None
+                self._recording = False
+                return False, f"Could not open microphone: {exc}"
+
+    def stop(self) -> bytes:
+        with self._lock:
+            self._recording = False
+            stream = self._stream
+            self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        if self.on_level:
+            try:
+                self.on_level(0.0)
+            except Exception:
+                pass
+        return b"".join(self._chunks)

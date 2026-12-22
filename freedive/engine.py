@@ -1,0 +1,1034 @@
+"""FreeDive Windows Desktop App engine: drives FreeDive's Brain, Executor, STT, and SafetyGate in-process."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from freefall.act.backend import make_input_backend
+from freefall.act.events import OSEvent
+from freefall.act.executor import ExecResult, Executor
+from freefall.act.focus import make_front_app
+from freefall.act.interrupt import UserInputMonitor
+from freefall.act.mapping import Mapping
+from freefall.audio import make_stt
+from freefall.audio.utterance import clean_transcript
+from freefall.brain import Brain, BrainConfig
+from freefall.capture.backends import make_backend
+from freefall.capture.capturer import Capturer
+from freefall.capture.displays import cursor_position, pick_display
+from freefall.capture.gate import ChangeGate
+from freefall.capture.ring import FrameRing
+from freefall.clock import SessionClock
+from freefall import instant
+from freefall.commands import Command, describe_command, parse_line
+from freefall.config import load_config
+from freefall.decide import get_decider
+from freefall.elements import ElementStore
+from freefall.providers import get_provider
+from freefall.providers._http import aclose_all
+from freefall.safety import KillSwitch, SafetyGate
+from freefall.safety.gate import Verdict
+from freefall.tasks import TaskStore
+from freefall.telemetry import Telemetry
+from freefall.types import Frame
+
+from .config_store import AppSettings
+from .fast_planner import FastOllamaPlanner
+from .uia_bridge import (
+    UIElementInfo,
+    act_on_element,
+    bg_click_point,
+    bg_scroll_point,
+    bg_type_hwnd,
+    snapshot_elements,
+    try_fast_uia_task,
+)
+from .win_helpers import copy_to_clipboard, ensure_ollama_running, open_target
+
+
+def _friendly_step(cmd: Command) -> str:
+    v, a = cmd.verb, cmd.args
+    if v == "click":
+        return f"Clicked ({a.get('x')}, {a.get('y')})"
+    if v == "double":
+        return f"Double-clicked ({a.get('x')}, {a.get('y')})"
+    if v == "move":
+        return f"Moved pointer to ({a.get('x')}, {a.get('y')})"
+    if v == "scroll":
+        dy = a.get("dy", 0)
+        return "Scrolled down" if dy > 0 else "Scrolled up"
+    if v == "type":
+        txt = str(a.get("text", ""))
+        return f'Typed "{txt[:32]}{"…" if len(txt) > 32 else ""}"'
+    if v == "press":
+        keys = "+".join(a.get("keys", []))
+        return f"Pressed {keys}"
+    if v == "open":
+        return f'Opened "{a.get("text") or a.get("target") or ""}"'
+    if v == "copy":
+        return "Copied text to clipboard"
+    if v == "point":
+        lbl = a.get("label") or ""
+        return f'Pointed at "{lbl}"' if lbl else f"Pointed at ({a.get('x')}, {a.get('y')})"
+    if v in ("circle", "highlight", "arrow", "clear"):
+        return f"Drew {v}" if v != "clear" else "Cleared drawings"
+    if v == "say":
+        txt = str(a.get("text", ""))
+        return f'Replied: "{txt[:36]}{"…" if len(txt) > 36 else ""}"'
+    if v == "el_press":
+        return f"Clicked element #{a.get('el', '')}"
+    if v == "el_type":
+        txt = str(a.get("text", ""))
+        return f'Typed "{txt[:28]}" into #{a.get("el", "")}'
+    if v == "el_focus":
+        return f"Focused element #{a.get('el', '')}"
+    if v == "done":
+        return "Finished task"
+    return describe_command(cmd)
+
+
+class WindowsDesktopExecutor(Executor):
+    """Executor subclass with Background mode (FreeDive's own coral cursor via UIA), Windows `open`, `copy`, and Guide drawing."""
+
+    def __init__(
+        self,
+        backend,
+        clock: SessionClock,
+        killswitch: KillSwitch,
+        *,
+        live: bool,
+        background: bool,
+        guide: bool,
+        target_hwnd: int,
+        uia_elements: dict[int, UIElementInfo],
+        on_fly: Callable[[float, float, str], None],
+        on_draw: Callable[[str, dict[str, Any]], None],
+        on_say: Callable[[str], None],
+        on_step: Callable[[str, str, float], None],
+    ) -> None:
+        super().__init__(backend, clock, killswitch, live=live)
+        self.background = background
+        self.guide = guide
+        self.target_hwnd = target_hwnd
+        self.uia_elements = uia_elements
+        self.on_fly = on_fly
+        self.on_draw = on_draw
+        self.on_say = on_say
+        self.on_step = on_step
+        self._virtual_pos: tuple[float, float] = cursor_position()
+
+    def _map_xy(self, x: float, y: float, frame: Frame | None) -> tuple[float, float]:
+        if frame is not None:
+            m = Mapping.for_frame(frame)
+            return m.to_global(x, y)
+        return float(x), float(y)
+
+    async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
+        t0 = time.perf_counter()
+        v, a = cmd.verb, cmd.args
+
+        # Say replies: display bubble + optional local TTS
+        if v == "say":
+            text = str(a.get("text", "")).strip()
+            if text:
+                self.on_say(text)
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            self.on_step(_friendly_step(cmd), "done", time.perf_counter() - t0)
+            return res
+
+        # Guide / ink drawing verbs
+        if v == "clear":
+            self.on_draw("clear", {})
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            self.on_step("Cleared drawings", "done", time.perf_counter() - t0)
+            return res
+
+        if v == "point" and "x" in a and "y" in a:
+            sx, sy = self._map_xy(a["x"], a["y"], frame)
+            lbl = str(a.get("label", ""))
+            self.on_fly(sx, sy, lbl or "Look here")
+            self.on_draw("point", {"x": sx, "y": sy, "label": lbl})
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            self.on_step(_friendly_step(cmd), "done", time.perf_counter() - t0)
+            return res
+
+        if v == "circle" and "x" in a and "y" in a:
+            sx, sy = self._map_xy(a["x"], a["y"], frame)
+            r = float(a.get("r", 36))
+            if frame is not None and frame.width:
+                m = Mapping.for_frame(frame)
+                r = r * (m.width_pt / max(1, frame.width))
+            self.on_fly(sx, sy, "Highlighting")
+            self.on_draw("circle", {"x": sx, "y": sy, "r": max(16.0, r)})
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            self.on_step(_friendly_step(cmd), "done", time.perf_counter() - t0)
+            return res
+
+        if v == "highlight" and all(k in a for k in ("x", "y", "w", "h")):
+            sx, sy = self._map_xy(a["x"], a["y"], frame)
+            sx2, sy2 = self._map_xy(a["x"] + a["w"], a["y"] + a["h"], frame)
+            self.on_fly((sx + sx2) / 2, (sy + sy2) / 2, "Highlighting")
+            self.on_draw("highlight", {"x": sx, "y": sy, "w": max(10.0, sx2 - sx), "h": max(10.0, sy2 - sy)})
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            self.on_step(_friendly_step(cmd), "done", time.perf_counter() - t0)
+            return res
+
+        if v == "arrow" and all(k in a for k in ("x1", "y1", "x2", "y2")):
+            sx1, sy1 = self._map_xy(a["x1"], a["y1"], frame)
+            sx2, sy2 = self._map_xy(a["x2"], a["y2"], frame)
+            self.on_fly(sx2, sy2, "Pointing")
+            self.on_draw("arrow", {"x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2})
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            self.on_step(_friendly_step(cmd), "done", time.perf_counter() - t0)
+            return res
+
+        # Guide mode never clicks or opens anything
+        if self.guide:
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            if v not in ("done", "wait", "inspect", "note", "task"):
+                res.error = "guide mode never clicks or types"
+            return res
+
+        # UI Automation element commands (`press #N`, `type #N "..."`, `focus #N`)
+        # Runs via UIA patterns (with atomic click-and-restore fallback for Chromium) — keeps user's mouse in place!
+        if v in ("el_press", "el_type", "el_focus"):
+            raw_id = a.get("el")
+            n = int(raw_id) if isinstance(raw_id, (int, str)) and str(raw_id).isdigit() else 0
+            info = self.uia_elements.get(n)
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            if info is None:
+                res.error = f"element #{n} not found in current UI tree"
+                return res
+            sx, sy = info.center
+            vx, vy = self._virtual_pos
+            if abs(sx - vx) + abs(sy - vy) > 20:
+                self.on_draw("trail", {"x1": vx, "y1": vy, "x2": sx, "y2": sy})
+            self._virtual_pos = (sx, sy)
+            lbl = f'{info.name[:24]}'
+            self.on_fly(sx, sy, lbl)
+            await asyncio.sleep(0.06)
+            if not self.live:
+                self.on_step(f'{_friendly_step(cmd)} "{info.name[:28]}" (dry-run)', "done", time.perf_counter() - t0)
+                return res
+            ok, how = await asyncio.to_thread(act_on_element, info, v, str(a.get("text", "")), False)
+            if ok:
+                res.injected = True
+                action_word = "Clicked" if v == "el_press" else "Typed into" if v == "el_type" else "Focused"
+                self.on_step(f'{action_word} "{info.name[:30]}"', "done", time.perf_counter() - t0)
+            else:
+                res.error = how
+                self.on_step(f'Could not act on "{info.name[:26]}"', "error", time.perf_counter() - t0)
+            return res
+
+        # Windows native `open "..."`
+        if v == "open":
+            target = str(a.get("text") or a.get("target") or "")
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            if not self.live:
+                self.on_step(f'Would open "{target}" (dry-run)', "done", time.perf_counter() - t0)
+                return res
+            ok, kind_or_err, label = open_target(target)
+            if ok:
+                res.injected = True
+                res.opened_kind = kind_or_err
+                res.opened_app = label
+                self.on_step(f'Opened "{label}"', "done", time.perf_counter() - t0)
+                await asyncio.sleep(0.45)  # give Windows a moment to paint the opened window
+            else:
+                res.error = kind_or_err
+                self.on_step(f'Could not open "{target}"', "error", time.perf_counter() - t0)
+            return res
+
+        # Windows clipboard `copy "..."`
+        if v == "copy":
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            if not self.live:
+                self.on_step("Would copy to clipboard (dry-run)", "done", time.perf_counter() - t0)
+                return res
+            ok, err = copy_to_clipboard(str(a.get("text", "")))
+            if ok:
+                res.injected = True
+                self.on_step("Copied to clipboard", "done", time.perf_counter() - t0)
+            else:
+                res.error = err
+            return res
+
+        # Background mode: Freefall uses its OWN coral cursor (UI Automation + PostMessage)
+        # and NEVER touches or moves the user's physical Windows mouse!
+        if self.background and self.live and v in ("move", "click", "double", "scroll", "type"):
+            res = ExecResult(cmd, posted_t=self.clock.now())
+            if v in ("move", "click", "double", "scroll") and "x" in a and "y" in a:
+                sx, sy = self._map_xy(a["x"], a["y"], frame)
+                vx, vy = self._virtual_pos
+                if abs(sx - vx) + abs(sy - vy) > 20:
+                    self.on_draw("trail", {"x1": vx, "y1": vy, "x2": sx, "y2": sy})
+                self._virtual_pos = (sx, sy)
+                self.on_fly(sx, sy, _friendly_step(cmd))
+                await asyncio.sleep(0.06)
+                if v == "move":
+                    res.injected = True
+                    self.on_step(_friendly_step(cmd), "done", time.perf_counter() - t0)
+                    return res
+                if v in ("click", "double"):
+                    btn = str(a.get("button", "left"))
+                    ok, how = await asyncio.to_thread(bg_click_point, sx, sy, btn, v == "double")
+                    if ok:
+                        res.injected = True
+                        self.on_step(_friendly_step(cmd) + " (own cursor)", "done", time.perf_counter() - t0)
+                    else:
+                        res.error = how
+                        self.on_step(f"Background click failed: {how}", "error", time.perf_counter() - t0)
+                    return res
+                if v == "scroll":
+                    dy = int(a.get("dy", 360))
+                    ok, how = await asyncio.to_thread(bg_scroll_point, sx, sy, dy)
+                    if ok:
+                        res.injected = True
+                        self.on_step(_friendly_step(cmd) + " (own cursor)", "done", time.perf_counter() - t0)
+                    else:
+                        res.error = how
+                    return res
+            if v == "type" and self.target_hwnd:
+                ok = await asyncio.to_thread(bg_type_hwnd, self.target_hwnd, str(a.get("text", "")), False)
+                res.injected = ok
+                self.on_step(_friendly_step(cmd), "done" if ok else "error", time.perf_counter() - t0)
+                return res
+
+        # Drive / Dry-run mode: glide the companion orb + real cursor toward target with a visible trail!
+        if v in ("move", "click", "double", "scroll") and "x" in a and "y" in a:
+            sx, sy = self._map_xy(a["x"], a["y"], frame)
+            self.on_fly(sx, sy, _friendly_step(cmd))
+            try:
+                cx, cy = cursor_position()
+                if abs(sx - cx) + abs(sy - cy) > 25:
+                    self.on_draw("trail", {"x1": cx, "y1": cy, "x2": sx, "y2": sy})
+                if self.live:
+                    steps = 8
+                    for i in range(1, steps + 1):
+                        if self.killswitch.stopped:
+                            break
+                        t = i / steps
+                        e = t * t * (3.0 - 2.0 * t)
+                        self.backend.post(OSEvent("mouse_move", cx + (sx - cx) * e, cy + (sy - cy) * e))
+                        await asyncio.sleep(0.011)
+                    await asyncio.sleep(0.015)
+                else:
+                    await asyncio.sleep(0.08)
+            except Exception:
+                await asyncio.sleep(0.14)
+        elif v == "drag" and "x2" in a and "y2" in a:
+            sx1, sy1 = self._map_xy(a["x1"], a["y1"], frame)
+            sx2, sy2 = self._map_xy(a["x2"], a["y2"], frame)
+            self.on_fly(sx1, sy1, "Dragging")
+            await asyncio.sleep(0.10)
+            self.on_fly(sx2, sy2, "Dropping")
+
+        res = await super().execute(cmd, frame)
+        if v not in ("done", "wait", "inspect", "note", "task"):
+            status = "error" if res.error else "done"
+            step_lbl = _friendly_step(cmd)
+            if not self.live and not res.error:
+                step_lbl += " (dry-run)"
+            self.on_step(step_lbl, status, time.perf_counter() - t0)
+        return res
+
+
+class FreeDiveEngine:
+    """Runs Freefall tasks and cached local STT on a background asyncio event loop."""
+
+    def __init__(
+        self,
+        settings: AppSettings,
+        *,
+        on_state: Callable[[str, str], None],
+        on_step: Callable[[str, str, float], None],
+        on_say: Callable[[str], None],
+        on_fly: Callable[[float, float, str], None],
+        on_draw: Callable[[str, dict[str, Any]], None],
+        on_log: Callable[[str], None],
+        on_confirm_request: Callable[[str, str, Callable[[bool], None]], None],
+        on_task_done: Callable[[str, str], None],
+        on_stt_ready: Callable[[str, bool, str], None],
+    ) -> None:
+        self.settings = settings
+        self.on_state = on_state
+        self.on_step = on_step
+        self.on_say = on_say
+        self.on_fly = on_fly
+        self.on_draw = on_draw
+        self.on_log = on_log
+        self.on_confirm_request = on_confirm_request
+        self.on_task_done = on_task_done
+        self.on_stt_ready = on_stt_ready
+
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._run_loop, daemon=True, name="freedive-engine")
+        self._thread.start()
+
+        self._stt_cache: dict[str, Any] = {}
+        self._stt_lock = threading.Lock()
+        self._fast_planner = FastOllamaPlanner()
+        self._current_kill: KillSwitch | None = None
+        self._current_future: Any = None
+        self._run_lock: asyncio.Lock | None = None
+        self._busy = False
+        self._last_scroll: tuple[float, int, int] | None = None
+
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def shutdown(self) -> None:
+        self.stop_current("app closing")
+        try:
+            fut = asyncio.run_coroutine_threadsafe(self._fast_planner.close(), self._loop)
+            fut.result(timeout=1.5)
+        except Exception:
+            pass
+        try:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        except Exception:
+            pass
+
+    def stop_current(self, reason: str = "stopped by user") -> None:
+        if self._current_kill is not None:
+            try:
+                self._current_kill.trigger(reason)
+            except Exception:
+                pass
+        if self._current_future is not None and not self._current_future.done():
+            try:
+                self._current_future.cancel()
+            except Exception:
+                pass
+
+    # --- Pre-warm local STT & Ollama in background ---
+
+    def warmup_async(self) -> None:
+        threading.Thread(target=self._warmup_worker, daemon=True, name="freedive-warmup").start()
+
+    def _warmup_worker(self) -> None:
+        # 1. Start Ollama and pre-load the selected vision model into GPU VRAM (keep_alive=30m)
+        if self.settings.provider.startswith("ollama:"):
+            ok = ensure_ollama_running(wait_s=15.0)
+            if ok:
+                model_name = self.settings.provider.split(":", 1)[1].strip()
+                try:
+                    import httpx
+
+                    httpx.post(
+                        "http://127.0.0.1:11434/api/chat",
+                        json={"model": model_name, "messages": [], "keep_alive": "30m"},
+                        timeout=45.0,
+                    )
+                except Exception as exc:
+                    self.on_log(f"Ollama warmup note: {exc}")
+            else:
+                self.on_log("Ollama is not running on 127.0.0.1:11434.")
+        # 2. Preload local speech model so first Ctrl+Space is instant!
+        spec = self.settings.stt
+        try:
+            stt = self._get_or_load_stt(spec)
+            # Trigger lazy ONNX session load once
+            if hasattr(stt, "_load"):
+                stt._load()
+            self.on_stt_ready(spec, True, "")
+        except Exception as exc:
+            self.on_stt_ready(spec, False, str(exc))
+
+    def _get_or_load_stt(self, spec: str):
+        with self._stt_lock:
+            if spec in self._stt_cache:
+                return self._stt_cache[spec]
+            cfg = load_config(
+                None,
+                {
+                    "provider": self.settings.provider,
+                    "decider": self.settings.decider,
+                    "stt": spec,
+                    "stt_language": "" if self.settings.stt_language == "auto" else self.settings.stt_language,
+                },
+            )
+            stt = make_stt(spec, cfg)
+            self._stt_cache[spec] = stt
+            return stt
+
+    def transcribe_async(self, pcm: bytes, rate: int, callback: Callable[[str, str | None], None]) -> None:
+        """Transcribe recorded PCM16 audio on the background loop and invoke callback(text, error)."""
+        if len(pcm) < 3200:  # < 0.1s
+            callback("", None)
+            return
+
+        async def _do():
+            try:
+                stt = await asyncio.to_thread(self._get_or_load_stt, self.settings.stt)
+                raw = await stt.transcribe(pcm, rate)
+                text = clean_transcript(raw)
+                callback(text, None)
+            except Exception as exc:
+                callback("", str(exc))
+
+        asyncio.run_coroutine_threadsafe(_do(), self._loop)
+
+    def run_task(self, text: str, target_hwnd: int = 0) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        # Signal any active run to stop immediately; _run_task_serialized awaits
+        # self._run_lock so the previous run's acting.lock is 100% released first.
+        self.stop_current("replaced by new request")
+        self._current_future = asyncio.run_coroutine_threadsafe(
+            self._run_task_serialized(clean, target_hwnd), self._loop
+        )
+
+    async def _run_task_serialized(self, task_text: str, target_hwnd: int = 0) -> None:
+        if self._run_lock is None:
+            self._run_lock = asyncio.Lock()
+        async with self._run_lock:
+            await self._run_task_async(task_text, target_hwnd=target_hwnd)
+
+    async def _run_task_async(self, task_text: str, target_hwnd: int = 0) -> None:
+        self._busy = True
+        self.settings.apply_env()
+        mode = self.settings.mode  # background | drive | guide | dry-run
+        background = mode == "background"
+        live = mode in ("background", "drive")
+        guide = mode == "guide"
+
+        self.on_state("thinking", "Finding target…")
+        self.on_log(f"Starting ({mode}): {task_text}")
+
+        # 0. FAST EXACT UIA PATH (0.1–0.4s): maximize/minimize/focus windows, named buttons/tabs/bookmarks, search!
+        # Works WITHOUT moving the user's physical mouse and WITHOUT waiting 20s for random pixel guessing.
+        if not guide:
+            try:
+                fast_res = await asyncio.to_thread(
+                    try_fast_uia_task,
+                    task_text,
+                    fallback_hwnd=target_hwnd,
+                    dry_run=not live,
+                )
+            except Exception:
+                fast_res = None
+            if fast_res is not None:
+                tx, ty = float(fast_res["x"]), float(fast_res["y"])
+                cx, cy = cursor_position()
+                if abs(tx - cx) + abs(ty - cy) > 20:
+                    self.on_draw("trail", {"x1": cx, "y1": cy, "x2": tx, "y2": ty})
+                self.on_fly(tx, ty, fast_res["step"][:28])
+                self.on_step(fast_res["step"], "done", 0.25)
+                self.on_state("done", "Done")
+                self.on_task_done("done", fast_res["summary"])
+                self._busy = False
+                return
+
+        if self.settings.provider.startswith("ollama:"):
+            ok = await asyncio.to_thread(ensure_ollama_running, 12.0)
+            if not ok:
+                self._busy = False
+                self.on_state("error", "Ollama not running")
+                self.on_task_done("error", "Ollama is not running on http://127.0.0.1:11434.")
+                return
+
+            # TURBO LOCAL PATH: bypasses FreeDive's 2,200-token Brain prompt + Capturer thread setup
+            # and streams directly from Ollama /api/chat with ~180-token KV-cached prompt!
+            import re as _re
+
+            instant_query = _re.sub(
+                r"^(?:(?:okay|ok|alright|so|well|now|um|uh|hey|hi|please|freefall|freedive)[,\s]+|"
+                r"(?:can\s+you|could\s+you|i\s+want\s+(?:you\s+)?to|just)\s+|"
+                r"i\s+(?=(?:open|play|click|press|scroll|search|zoom|type)\b))+",
+                "",
+                task_text.strip(),
+                flags=_re.I,
+            ).rstrip("?.!").strip()
+
+            clock = SessionClock()
+            killswitch = KillSwitch()
+            self._current_kill = killswitch
+            decider = get_decider("local", load_config(None, {"provider": self.settings.provider, "decider": "local"}))
+            uia_elements: dict[int, UIElementInfo] = {}
+            exec_backend = make_input_backend(live)
+            executor = WindowsDesktopExecutor(
+                exec_backend,
+                clock,
+                killswitch,
+                live=live,
+                background=background,
+                guide=guide,
+                target_hwnd=target_hwnd,
+                uia_elements=uia_elements,
+                on_fly=self.on_fly,
+                on_draw=self.on_draw,
+                on_say=self.on_say,
+                on_step=self.on_step,
+            )
+
+            async def fast_gui_confirm(cmd: Command, verdict: Verdict) -> bool:
+                fut: asyncio.Future[bool] = self._loop.create_future()
+                action_str = _friendly_step(cmd)
+                self.on_state("paused", f"Confirm: {action_str}")
+
+                def _done(allowed: bool) -> None:
+                    if not fut.done():
+                        self._loop.call_soon_threadsafe(fut.set_result, allowed)
+
+                self.on_confirm_request(action_str, verdict.reason, _done)
+                try:
+                    allowed = await asyncio.wait_for(fut, timeout=35.0)
+                except Exception:
+                    allowed = False
+                if allowed:
+                    self.on_state("working", action_str)
+                else:
+                    self.on_step(f"Cancelled: {action_str}", "error", 0.0)
+                return allowed
+
+            gate = SafetyGate(
+                decider,
+                confirm=fast_gui_confirm,
+                live=live,
+                confirmations=self.settings.confirmations,
+            )
+
+            # Check FreeDive's built-in instant grammar FIRST (<50ms, zero Ollama call!)
+            intent = None if guide else instant.match(
+                instant_query,
+                platform="windows",
+                last_scroll=self._last_scroll,
+                now=time.monotonic(),
+            )
+            if intent is not None:
+                try:
+                    frame, _jpg, _disp = await asyncio.to_thread(
+                        self._fast_planner._grabber.grab, self.settings.max_edge, 65, target_hwnd
+                    )
+                    ptr = None
+                    try:
+                        gx, gy = cursor_position()
+                        ptr = Mapping.for_frame(frame).to_shot(gx, gy)
+                    except Exception:
+                        ptr = None
+                    lines = instant.plan(intent, frame.width, frame.height, pointer=ptr)
+                    if intent.kind == "scroll":
+                        self._last_scroll = (
+                            time.monotonic(),
+                            intent.dx,
+                            intent.dy or int(intent.pages * frame.height * 0.85),
+                        )
+                    err_msg = None
+                    for raw_line in lines:
+                        parsed = parse_line(raw_line)
+                        if not isinstance(parsed, Command):
+                            continue
+                        v = await gate.check(parsed, frame)
+                        v = await gate.finalize(parsed, v)
+                        if v.action == "deny":
+                            err_msg = v.reason
+                            self.on_step(f"Blocked: {v.reason}", "error", 0.0)
+                            break
+                        exec_res = await executor.execute(parsed, frame)
+                        if exec_res.error:
+                            err_msg = exec_res.error
+                            break
+                    if err_msg:
+                        self.on_state("error", err_msg[:34])
+                        self.on_task_done("error", err_msg)
+                    else:
+                        self.on_state("done", "Done")
+                        self.on_task_done("done", f"Ran: {task_text}")
+                except Exception as exc:
+                    self.on_state("error", str(exc)[:34])
+                    self.on_task_done("error", str(exc))
+                finally:
+                    executor.release_all()
+                    self._current_kill = None
+                    self._busy = False
+                return
+
+            async def _get_fast_elements(frame: Frame, disp):
+                if guide:
+                    return None, "", 0
+                try:
+                    table, infos, win = await asyncio.to_thread(
+                        snapshot_elements,
+                        fallback_hwnd=target_hwnd,
+                        frame_seq=frame.seq,
+                        frame_w=frame.width,
+                        frame_h=frame.height,
+                        disp_x=disp.x,
+                        disp_y=disp.y,
+                        disp_w=disp.width_pt,
+                        disp_h=disp.height_pt,
+                        limit=36,
+                        budget_s=0.35,
+                    )
+                    win_title = ""
+                    win_hwnd = 0
+                    if win is not None:
+                        try:
+                            win_title = (win.Name or "").strip()
+                            win_hwnd = int(win.NativeWindowHandle or 0)
+                        except Exception:
+                            pass
+                    if table is not None and infos:
+                        uia_elements.clear()
+                        uia_elements.update(infos)
+                        return table, win_title, win_hwnd
+                    return None, win_title, win_hwnd
+                except Exception:
+                    pass
+                return None, "", 0
+
+            model_name = self.settings.provider.split(":", 1)[1].strip()
+            try:
+                status, summary = await self._fast_planner.run(
+                    model=model_name,
+                    task_text=task_text,
+                    executor=executor,
+                    gate=gate,
+                    killswitch=killswitch,
+                    max_edge=self.settings.max_edge,
+                    guide=guide,
+                    get_elements=_get_fast_elements,
+                    target_hwnd=target_hwnd,
+                    max_turns=5,
+                )
+                if status == "done":
+                    self.on_state("done", "Done")
+                    self.on_task_done("done", summary)
+                elif status == "stopped":
+                    self.on_state("paused", "Stopped")
+                    self.on_task_done("stopped", summary)
+                else:
+                    self.on_state("error", summary[:34])
+                    self.on_task_done("error", summary)
+            except asyncio.CancelledError:
+                self.on_state("paused", "Stopped")
+                self.on_task_done("stopped", "Cancelled")
+            except Exception as exc:
+                self.on_state("error", str(exc)[:34])
+                self.on_task_done("error", str(exc))
+            finally:
+                executor.release_all()
+                self._current_kill = None
+                self._busy = False
+            return
+
+        cfg = load_config(
+            None,
+            {
+                "provider": self.settings.provider,
+                "decider": self.settings.decider,
+                "stt": self.settings.stt,
+                "stt_language": "" if self.settings.stt_language == "auto" else self.settings.stt_language,
+            },
+        )
+        cfg.max_edge = self.settings.max_edge
+        cfg.confirmations = self.settings.confirmations
+
+        clock = SessionClock()
+        tele = Telemetry(cfg.runs_dir, clock)
+        # Use a fresh per-run in-memory TaskStore so old finished/failed tasks
+        # never clutter the local vision model's context window.
+        tasks = TaskStore()
+        killswitch = KillSwitch()
+        self._current_kill = killswitch
+
+        try:
+            provider = get_provider(cfg.provider, cfg)
+            decider = get_decider(cfg.decider or "local", cfg)
+            display = pick_display(cfg.display)
+            cap_backend = make_backend("auto", cfg.exclude_bundle_ids)
+        except Exception as exc:
+            tele.close()
+            tasks.close()
+            self._busy = False
+            self.on_state("error", "Setup error")
+            self.on_task_done("error", str(exc))
+            return
+
+        uia_elements: dict[int, UIElementInfo] = {}
+        element_store: ElementStore | None = None
+        if not guide:
+            element_store = ElementStore()
+
+        exec_backend = make_input_backend(live)
+        executor = WindowsDesktopExecutor(
+            exec_backend,
+            clock,
+            killswitch,
+            live=live,
+            background=background,
+            guide=guide,
+            target_hwnd=target_hwnd,
+            uia_elements=uia_elements,
+            on_fly=self.on_fly,
+            on_draw=self.on_draw,
+            on_say=self.on_say,
+            on_step=self.on_step,
+        )
+
+        ring = FrameRing(cfg.ring_size)
+        capturer = Capturer(
+            cap_backend,
+            display,
+            clock,
+            ring,
+            fps=cfg.fps,
+            max_edge=cfg.max_edge,
+            jpeg_quality=cfg.jpeg_quality,
+            gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
+            on_capture_lost=lambda: killswitch.trigger("screen capture failed"),
+        )
+        capturer.start()
+
+        async def gui_confirm(cmd: Command, verdict: Verdict) -> bool:
+            fut: asyncio.Future[bool] = self._loop.create_future()
+            action_str = _friendly_step(cmd)
+            self.on_state("paused", f"Confirm: {action_str}")
+
+            def _done(allowed: bool) -> None:
+                if not fut.done():
+                    self._loop.call_soon_threadsafe(fut.set_result, allowed)
+
+            self.on_confirm_request(action_str, verdict.reason, _done)
+            try:
+                allowed = await asyncio.wait_for(fut, timeout=35.0)
+            except Exception:
+                allowed = False
+            if allowed:
+                self.on_state("working", action_str)
+            else:
+                self.on_step(f"Cancelled: {action_str}", "error", 0.0)
+            return allowed
+
+        gate = SafetyGate(
+            decider,
+            threshold=cfg.risk_threshold,
+            timeout_s=cfg.risk_timeout_s,
+            mode=cfg.risk_check,
+            confirm=gui_confirm,
+            live=live,
+            confirmations=self.settings.confirmations,
+            fast_path=cfg.risk_fast_path,
+        )
+
+        def log_line(msg: str) -> None:
+            self.on_log(msg)
+
+        brain = Brain(
+            provider=provider,
+            decider=decider,
+            ring=ring,
+            executor=executor,
+            gate=gate,
+            clock=clock,
+            telemetry=tele,
+            tasks=tasks,
+            killswitch=killswitch,
+            printer=log_line,
+            cursor=cursor_position,
+            ax_chain=None,
+            elements=element_store,
+            front_app=make_front_app() if (live and not background) else None,
+            config=BrainConfig(
+                max_turns=cfg.turns_for("drive" if live else "dry-run"),
+                max_seconds=cfg.max_seconds,
+                max_tokens=max(cfg.max_tokens, 1600) if cfg.provider.startswith("ollama:") else cfg.max_tokens,
+                frames_per_turn=cfg.frames_per_turn,
+                app_response_timeout_s=cfg.app_response_timeout_s,
+                replan_check=False if cfg.provider.startswith("ollama:") else None,
+                coordinate_space=cfg.coordinate_space,
+                language="" if self.settings.stt_language == "auto" else self.settings.stt_language,
+                dry_run=not live,
+                # Keep Background execution in WindowsDesktopExecutor (own coral cursor,
+                # physical mouse untouched) while allowing the vision model to ALSO click
+                # visual targets like YouTube video players directly when not in the toolbar UIA tree!
+                background=False,
+                guide=guide,
+                app_client=True,
+                draw=True,
+                platform="windows",
+                show_events=False,
+            ),
+        )
+
+        monitor = None
+        run_started_t = time.monotonic()
+        try:
+            def _on_user_input(kind: str, _keycode: int | None = None) -> None:
+                # In Background mode the user keeps using their own mouse & keyboard freely!
+                if not live or background:
+                    return
+                if time.monotonic() - run_started_t < 1.2:
+                    return
+                if kind == "mouse_move":
+                    return
+                self._loop.call_soon_threadsafe(self.on_state, "paused", "Paused (you took over)")
+                brain.pause(f"user {kind}")
+
+            monitor = UserInputMonitor(
+                killswitch,
+                on_user_input=_on_user_input if (live and not background) else None,
+                on_kill=lambda: self._loop.call_soon_threadsafe(self.on_state, "paused", "Stopped (Esc ×2)"),
+            ).start()
+            if monitor.error:
+                self.on_log(f"Input monitor note: {monitor.error}")
+            else:
+                brain.user_idle = monitor.idle_for
+        except Exception as exc:
+            self.on_log(f"Input monitor skipped: {exc}")
+
+        try:
+            req = tasks.add(task_text, activate=True)
+            brain.note_task_id = req.id
+            # Guide the planner to handle natural, imperfect human speech & stop cleanly once done
+            brain.private_hints.append(
+                "The user spoke casually; speech-to-text may contain phonetic/homophone slips "
+                "(e.g. 'often'->'open', 'auto dot'->'auto dub'/audio track, 'I play'->'play'). "
+                "Infer their real intent from the visible page/app controls (settings gear, audio track, "
+                "video thumbnails, player buttons) instead of typing misheard words into a search box "
+                "unless they explicitly asked to search. Once the action visibly succeeds, write `done` "
+                "immediately—never click the same spot repeatedly."
+            )
+
+            # Fast path: FreeDive's instant command grammar (strip casual speech fillers + trailing ?/.!)
+            import re as _re
+
+            instant_query = _re.sub(
+                r"^(?:(?:okay|ok|alright|so|well|now|um|uh|hey|hi|please|freefall|freedive)[,\s]+|"
+                r"(?:can\s+you|could\s+you|i\s+want\s+(?:you\s+)?to|just)\s+|"
+                r"i\s+(?=(?:open|play|click|press|scroll|search|zoom|type)\b))+",
+                "",
+                task_text.strip(),
+                flags=_re.I,
+            ).rstrip("?.!").strip()
+            intent = None if guide else instant.match(
+                instant_query,
+                platform="windows",
+                last_scroll=self._last_scroll,
+                now=time.monotonic(),
+            )
+            if intent is not None:
+                frame = None
+                for _ in range(20):
+                    latest = ring.latest()
+                    if latest:
+                        frame = latest[-1] if isinstance(latest, list) else latest
+                        break
+                    await asyncio.sleep(0.025)
+                w = frame.width if frame else int(display.width_pt)
+                h = frame.height if frame else int(display.height_pt)
+                ptr = None
+                try:
+                    gx, gy = cursor_position()
+                    if frame is not None:
+                        ptr = Mapping.for_frame(frame).to_shot(gx, gy)
+                except Exception:
+                    ptr = None
+                lines = instant.plan(intent, w, h, pointer=ptr)
+                if intent.kind == "scroll":
+                    self._last_scroll = (time.monotonic(), intent.dx, intent.dy or int(intent.pages * h * 0.85))
+                err_msg = None
+                for raw_line in lines:
+                    parsed = parse_line(raw_line)
+                    if not isinstance(parsed, Command):
+                        continue
+                    v = await gate.check(parsed, frame)
+                    v = await gate.finalize(parsed, v)
+                    if v.action == "deny":
+                        err_msg = v.reason
+                        self.on_step(f"Blocked: {v.reason}", "error", 0.0)
+                        break
+                    exec_res = await executor.execute(parsed, frame)
+                    if exec_res.error:
+                        err_msg = exec_res.error
+                        break
+                if err_msg:
+                    self.on_state("error", err_msg[:34])
+                    self.on_task_done("error", err_msg)
+                else:
+                    self.on_state("done", "Done")
+                    self.on_task_done("done", f"Ran instant command: {task_text}")
+                return
+
+            # Populate live Windows UI Automation element table (#1, #2, #3...) so the AI model
+            # targets exact buttons/links/fields instead of guessing random pixels!
+            if element_store is not None:
+                first_frame = None
+                for _ in range(15):
+                    latest = ring.latest()
+                    if latest:
+                        first_frame = latest[-1] if isinstance(latest, list) else latest
+                        break
+                    await asyncio.sleep(0.025)
+                if first_frame is not None:
+                    try:
+                        table, infos, _win = await asyncio.to_thread(
+                            snapshot_elements,
+                            fallback_hwnd=target_hwnd,
+                            frame_seq=first_frame.seq,
+                            frame_w=first_frame.width,
+                            frame_h=first_frame.height,
+                            disp_x=display.x,
+                            disp_y=display.y,
+                            disp_w=display.width_pt,
+                            disp_h=display.height_pt,
+                            limit=20,
+                            budget_s=0.40,
+                        )
+                        if table is not None and infos:
+                            uia_elements.clear()
+                            uia_elements.update(infos)
+                            element_store.put(table)
+                    except Exception as exc:
+                        self.on_log(f"UIA snapshot skipped: {exc}")
+
+            result = await brain.run(task_text)
+            if result.status == "done":
+                summary = result.summary or "Done"
+                self.on_state("done", "Done")
+                self.on_task_done("done", summary)
+            elif result.status == "stopped":
+                self.on_state("paused", "Stopped")
+                self.on_task_done("stopped", result.error or "Stopped")
+            elif result.status in ("unverified", "asked", "max_turns"):
+                msg = result.summary or result.error or result.status
+                self.on_state("done", "Done")
+                self.on_task_done(result.status, msg)
+            else:
+                err = result.error or result.summary or f"Stopped ({result.status})"
+                self.on_state("error", err[:34])
+                self.on_task_done("error", err)
+        except asyncio.CancelledError:
+            self.on_state("paused", "Stopped")
+            self.on_task_done("stopped", "Cancelled")
+        except Exception as exc:
+            self.on_state("error", str(exc)[:34])
+            self.on_task_done("error", str(exc))
+        finally:
+            executor.release_all()
+            capturer.stop()
+            if monitor:
+                try:
+                    monitor.stop()
+                except Exception:
+                    pass
+            try:
+                await aclose_all()
+            except Exception:
+                pass
+            tele.close()
+            tasks.close()
+            self._current_kill = None
+            self._busy = False
