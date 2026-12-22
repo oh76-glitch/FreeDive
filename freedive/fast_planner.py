@@ -155,9 +155,9 @@ need_vision        (output this when the target is visual and NOT listed in UI, 
 done "brief feedback"  (emit IMMEDIATELY once finished, with a natural 3-10 word summary of what you did!)
 
 Rules:
-- If the user is chatting, greeting you, checking the mic ("can you hear me?", "hello", "thanks"), or asking a question answered by the screen or Recent activity: DO NOT click anything! Reply naturally with `say "..."` then `done "answered"`.
+- If the user is chatting, greeting you, checking the mic ("can you hear me?", "hello", "thanks"), giving feedback/complaining ("still can't see it", "that didn't work", "wrong one"), or asking a question: DO NOT click or type random items from UI! Reply helpfully with `say "..."` then `done "answered"`.
 - NEVER repeat anything listed in "Already completed". Move to the NEXT unfinished step, or emit `done "..."` if done!
-- NEVER guess a random `#N` element. If the target isn't in UI:, output `need_vision`.
+- NEVER guess a random `#N` element or type random app names that the user did not ask for. If the target isn't in UI:, output `need_vision`.
 - For searching YouTube or Google, prefer `youtube_search "query"` or `web_search "query"` directly (10x faster than clicking search bars!)."""
 
 VISION_SYSTEM_PROMPT = """You are FreeDive, a smart Windows assistant using the screenshot (0-1000 grid: 0,0 top-left, 1000,1000 bottom-right).
@@ -400,6 +400,11 @@ def _normalize_line(
     m_type_key = re.match(r'^type\s+["\']((?:ctrl|alt|shift|win)\+[a-z0-9]+|enter|return|escape|tab)["\']$', line, re.I)
     if m_type_key:
         line = f"press {m_type_key.group(1).lower()}"
+
+    # 6b. Fix malformed `type "Search box" "actual text"` (two quoted strings) -> `type "actual text"`
+    m_two_q = re.match(r'^type\s+["\'][^"\']+["\']\s+(["\'].+["\'])$', line, re.I)
+    if m_two_q:
+        line = f"type {m_two_q.group(1)}"
 
     # 7. Fix swapped `type "text" #N` emitted by smaller models -> `type #N "text"`
     m_swap = re.match(r'^type\s+(".*?"|\'.*?\')\s+(#\d+)$', line, re.I)
@@ -1122,6 +1127,12 @@ class FastOllamaPlanner:
             if outcome.get("saw_done") or guide or outcome.get("saw_say_only"):
                 _trace(f"=== END done summary={last_summary!r} ===")
                 return "done", last_summary or "Done"
+
+            # Simple 1-step open/search commands are ALREADY complete after Turn 1 — don't waste Turn 2!
+            if not complex_mode and turn == 1 and turn_cmds and turn_cmds[0].startswith(("open ", "youtube_search ", "web_search ")):
+                summary_done = last_summary or f"Done: {turn_cmds[0]}"
+                _trace(f"=== END simple_done summary={summary_done!r} ===")
+                return "done", summary_done
 
             if dup_blocked and not turn_cmds:
                 dup_block_streak += 1

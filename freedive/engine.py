@@ -581,16 +581,18 @@ class FreeDiveEngine:
         # Normalize common casual speech prefixes & Whisper phonetic slips (zero latency!)
         import re as _re
 
-        norm_task = task_text.strip()
+        norm_task = task_text.strip().lstrip("-•*—– \"'\t").strip()
         for pat, rep in [
             (r"\bgogill\.com\b", "google.com"),
             (r"\bgogill\b", "Google"),
             (r"\banti[\s\-]+gravity\b", "Antigravity"),
             (r"\byou\s+tube\b", "YouTube"),
             (r"\bnote\s+pad\b", "Notepad"),
+            (r"\bmicrosoft\s+world\b", "Microsoft Word"),
             (r"^(?:أفتح|افتح)\s+(?:جوجل|قوقل)\s+(?:كران|كروم)$", "open Google Chrome"),
             (r"^(?:أفتح|افتح)\s+(?:يوتيوب|اليوتيوب)$", "open YouTube"),
             (r"^(?:أفتح|افتح)\s+(?:جوجل|قوقل)$", "open Google"),
+            (r"^(?:أفتح|افتح)\s+(?:وورد|مايكروسوفت\s+وورد|الورد)$", "open Microsoft Word"),
         ]:
             norm_task = _re.sub(pat, rep, norm_task, flags=_re.I)
 
@@ -658,15 +660,15 @@ class FreeDiveEngine:
                 "google chrome", "chrome", "youtube", "google", "notepad", "calculator", "spotify",
                 "discord", "steam", "epic games", "antigravity", "vs code", "vscode", "edge",
                 "settings", "terminal", "file explorer", "explorer", "whatsapp", "gmail", "github", "chatgpt", "gemini",
+                "word", "microsoft word", "excel", "microsoft excel", "powerpoint", "microsoft powerpoint", "outlook", "teams",
             )):
-                from .win_helpers import _KNOWN_APPS, _DOMAIN_RE, _find_start_menu_shortcut
+                from .win_helpers import _DOMAIN_RE, find_installed_app
 
                 cl = cand.lower()
                 is_known = (
-                    cl in _KNOWN_APPS
-                    or bool(_DOMAIN_RE.match(cand))
+                    bool(_DOMAIN_RE.match(cand))
                     or cl.startswith(("http://", "https://"))
-                    or (explicit_open and _find_start_menu_shortcut(cand) is not None)
+                    or await asyncio.to_thread(find_installed_app, cand)
                 )
                 if is_known:
                     if not live:
