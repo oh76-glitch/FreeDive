@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import tkinter as tk
@@ -38,6 +39,7 @@ from .overlay import (
     GuideInkOverlay,
 )
 from .win_helpers import (
+    ContinuousVoiceMonitor,
     LocalSpeaker,
     MicRecorder,
     PushToTalkMonitor,
@@ -47,6 +49,7 @@ from .win_helpers import (
     focus_hwnd,
     get_foreground_hwnd,
     get_work_area,
+    set_windows_autostart,
 )
 
 BG_MAIN = "#18191D"
@@ -89,10 +92,16 @@ class FreeDiveDesktopApp:
         self.toast = AnswerToast(self.root)
         self.confirm_pill = ConfirmPill(self.root)
 
-        # Local TTS + Microphone
+        # Local TTS + Microphone + Always-On Hands-Free VAD Monitor
         self.speaker = LocalSpeaker()
         self.speaker.enabled = self.settings.speak_replies
         self.mic = MicRecorder(on_level=self._on_mic_level)
+        self.vad = ContinuousVoiceMonitor(
+            on_utterance=self._on_vad_utterance,
+            on_speech_start=lambda: self.root.after(0, self._on_vad_speech_start),
+            on_level=self._on_mic_level,
+            should_pause=lambda: self.mic.recording or self.speaker.speaking or self.engine.busy,
+        )
 
         # FreeDive Engine
         self.engine = FreeDiveEngine(
@@ -106,6 +115,8 @@ class FreeDiveDesktopApp:
             on_confirm_request=self._cb_confirm,
             on_task_done=self._cb_task_done,
             on_stt_ready=self._cb_stt_ready,
+            on_thought=self._cb_thought,
+            on_watch_status=self._cb_watch_status,
         )
 
         self._build_ui()
@@ -136,6 +147,10 @@ class FreeDiveDesktopApp:
         # Warm up Ollama + Whisper in background
         self._set_header_status("Warming up voice & AI…", AMBER)
         self.engine.warmup_async()
+
+        # Start Always-On Live Mic automatically if enabled
+        if self.settings.always_on_mic:
+            self._apply_always_on(True, persist=False)
 
         # Live elapsed timer tick
         self._timer_tick()
@@ -194,6 +209,21 @@ class FreeDiveDesktopApp:
         )
         for label, code in LANGUAGE_PRESETS:
             self._lang_menu.add_command(label=label, command=lambda c=code: self._set_language(c))
+
+        # 1-click Always-On Hands-Free Live Mic Pill
+        self.live_pill = tk.Label(
+            hdr,
+            text="🎙 Live",
+            fg=TEXT_MUTED,
+            bg="#23252C",
+            font=("Segoe UI Semibold", 8),
+            padx=7,
+            pady=2,
+            cursor="hand2",
+        )
+        self.live_pill.pack(side="left", padx=(6, 0))
+        self.live_pill.bind("<Button-1>", lambda _e: self._toggle_always_on())
+        self._refresh_live_pill()
 
         hide_btn = tk.Label(hdr, text="—", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 11), cursor="hand2", padx=6)
         hide_btn.pack(side="right")
@@ -289,7 +319,31 @@ class FreeDiveDesktopApp:
         # Divider
         tk.Frame(self.shell, bg=BORDER, height=1).pack(fill="x", pady=(0, 10))
 
-        # 4. Now Card (active task + steps + Stop button + Reply)
+        # Active Screen Monitor Banner (hidden until watching something)
+        self.watch_bar = tk.Frame(self.shell, bg="#1F2430", padx=10, pady=6)
+        self.watch_lbl = tk.Label(
+            self.watch_bar,
+            text="",
+            fg=EMERALD,
+            bg="#1F2430",
+            font=("Segoe UI Semibold", 8),
+            anchor="w",
+        )
+        self.watch_lbl.pack(side="left", fill="x", expand=True)
+        watch_stop = tk.Label(
+            self.watch_bar,
+            text="Stop Watch",
+            fg="#FFFFFF",
+            bg="#2F3545",
+            font=("Segoe UI Semibold", 8),
+            padx=7,
+            pady=2,
+            cursor="hand2",
+        )
+        watch_stop.pack(side="right", padx=(6, 0))
+        watch_stop.bind("<Button-1>", lambda _e: self._stop_watch_clicked())
+
+        # 4. Now Card (active task + thought + steps + Stop button + Reply)
         tk.Label(self.shell, text="Now", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 9), anchor="w").pack(
             fill="x", pady=(0, 6)
         )
@@ -329,6 +383,17 @@ class FreeDiveDesktopApp:
 
         self.elapsed_lbl = tk.Label(now_hdr, text="", fg=TEXT_MUTED, bg=BG_CARD, font=("Consolas", 9))
         self.elapsed_lbl.pack(side="right", padx=(4, 4))
+
+        self.thought_lbl = tk.Label(
+            self.now_card,
+            text="",
+            fg="#A5B4FC",
+            bg=BG_CARD,
+            font=("Segoe UI Italic", 8),
+            anchor="w",
+            wraplength=330,
+            justify="left",
+        )
 
         self.steps_frame = tk.Frame(self.now_card, bg=BG_CARD)
         self.steps_frame.pack(fill="x", pady=(8, 0))
@@ -452,8 +517,14 @@ class FreeDiveDesktopApp:
         self.speak_var = tk.BooleanVar(value=self.settings.speak_replies)
         self.companion_var = tk.BooleanVar(value=self.settings.show_companion)
         self.confirm_var = tk.BooleanVar(value=self.settings.confirmations)
+        self.always_on_var = tk.BooleanVar(value=self.settings.always_on_mic)
+        self.wake_word_var = tk.BooleanVar(value=self.settings.wake_word_only)
+        self.autostart_var = tk.BooleanVar(value=self.settings.auto_start)
 
         for var, txt in [
+            (self.always_on_var, "Always-on hands-free voice (Live Mic)"),
+            (self.wake_word_var, "Require wake word ('FreeDive') in Live Mic mode"),
+            (self.autostart_var, "Start FreeDive automatically with Windows"),
             (self.speak_var, "Speak replies aloud (local Windows voice)"),
             (self.companion_var, "Show floating companion orb on screen"),
             (self.confirm_var, "Ask before sending, deleting, or closing"),
@@ -613,6 +684,12 @@ class FreeDiveDesktopApp:
         self.settings.speak_replies = bool(self.speak_var.get())
         self.settings.show_companion = bool(self.companion_var.get())
         self.settings.confirmations = bool(self.confirm_var.get())
+        self.settings.wake_word_only = bool(self.wake_word_var.get())
+        new_always_on = bool(self.always_on_var.get())
+        new_autostart = bool(self.autostart_var.get())
+        if new_autostart != self.settings.auto_start:
+            set_windows_autostart(new_autostart)
+            self.settings.auto_start = new_autostart
 
         vendor = self.settings.provider_vendor()
         key_val = self.key_var.get().strip()
@@ -623,6 +700,7 @@ class FreeDiveDesktopApp:
         self.speaker.enabled = self.settings.speak_replies
         self.companion.set_enabled(self.settings.show_companion)
         self.ptt.hotkey = self.settings.hotkey
+        self._apply_always_on(new_always_on, persist=True)
         self._refresh_footer()
         self._toggle_settings()
         self._set_header_status("Settings saved", EMERALD)
@@ -640,10 +718,96 @@ class FreeDiveDesktopApp:
         self.task_title_lbl.configure(text=title)
         self._task_start_t = time.monotonic()
         self.elapsed_lbl.configure(text="0:00")
+        self.thought_lbl.pack_forget()
         for w in self.steps_frame.winfo_children():
             w.destroy()
         self.reply_lbl.pack_forget()
         self._position_popover()
+
+    def _refresh_live_pill(self) -> None:
+        on = bool(self.settings.always_on_mic and self.vad.running)
+        if on:
+            self.live_pill.configure(text="🎙 Live ON", fg="#FFFFFF", bg=CORAL)
+        else:
+            self.live_pill.configure(text="🎙 Live", fg=TEXT_MUTED, bg="#23252C")
+
+    def _toggle_always_on(self) -> None:
+        self._apply_always_on(not self.settings.always_on_mic, persist=True)
+
+    def _apply_always_on(self, enable: bool, *, persist: bool = True) -> None:
+        if enable:
+            ok, err = self.vad.start()
+            if not ok:
+                self.settings.always_on_mic = False
+                self._set_header_status("Mic error", ROSE)
+                self._add_step_row(err, "error")
+            else:
+                self.settings.always_on_mic = True
+                self._set_header_status("Always-On Ready", EMERALD)
+                hint = 'Say "FreeDive …"' if self.settings.wake_word_only else "Speak anytime — I'm listening"
+                self.task_title_lbl.configure(text=hint)
+        else:
+            self.vad.stop()
+            self.settings.always_on_mic = False
+            self._set_header_status("Waiting for you", AMBER)
+        if hasattr(self, "always_on_var"):
+            self.always_on_var.set(self.settings.always_on_mic)
+        if persist:
+            save_settings(self.settings)
+        self._refresh_live_pill()
+
+    def _on_vad_speech_start(self) -> None:
+        self._set_header_status("Listening…", CORAL)
+        self._draw_mic_button(True)
+
+    def _on_vad_utterance(self, pcm: bytes, rate: int) -> None:
+        self.root.after(0, lambda: (self._draw_mic_button(False), self._set_header_status("Transcribing…", CORAL)))
+        t0 = time.perf_counter()
+
+        def _on_done(text: str, err: str | None) -> None:
+            dt = time.perf_counter() - t0
+            self.root.after(0, lambda: self._handle_vad_transcript(text, err, dt))
+
+        self.engine.transcribe_async(pcm, rate, _on_done)
+
+    def _handle_vad_transcript(self, text: str, err: str | None, dt: float) -> None:
+        if err or not text:
+            if self.settings.always_on_mic:
+                self._set_header_status("Always-On Ready", EMERALD)
+            return
+        clean = text.strip()
+        if self.settings.wake_word_only:
+            m_wake = re.match(r"^(?:hey\s+|ok\s+|okay\s+)?(?:free\s*dive|free\s*fall|فري\s*دايف)[,:\s]*(.*)$", clean, re.I)
+            if not m_wake:
+                self._set_header_status("Always-On Ready", EMERALD)
+                return
+            clean = m_wake.group(1).strip() or "Hey FreeDive"
+        self._handle_transcript(clean, None, dt)
+
+    def _stop_watch_clicked(self) -> None:
+        self.engine.stop_watch()
+        self._set_header_status("Monitor stopped", AMBER)
+
+    def _cb_thought(self, text: str) -> None:
+        def _u():
+            self.thought_lbl.configure(text=f"💭 {text}")
+            if not self.thought_lbl.winfo_ismapped():
+                self.thought_lbl.pack(fill="x", pady=(6, 0), before=self.steps_frame)
+            self._position_popover()
+
+        self.root.after(0, _u)
+
+    def _cb_watch_status(self, active: bool, label: str) -> None:
+        def _u():
+            if active:
+                self.watch_lbl.configure(text=f"👁 {label}")
+                if not self.watch_bar.winfo_ismapped():
+                    self.watch_bar.pack(fill="x", pady=(0, 8), before=self.now_card.master)
+            else:
+                self.watch_bar.pack_forget()
+            self._position_popover()
+
+        self.root.after(0, _u)
 
     def _add_step_row(self, text: str, status: str, elapsed_s: float | None = None) -> None:
         row = tk.Frame(self.steps_frame, bg=BG_CARD)
@@ -873,6 +1037,8 @@ class FreeDiveDesktopApp:
         icon_img = create_tray_icon_image(64, CORAL)
         menu = pystray.Menu(
             pystray.MenuItem("Show / Hide FreeDive", lambda _i, _it: self.root.after(0, self.toggle_popover), default=True),
+            pystray.MenuItem("Toggle Always-On Voice (Live Mic)", lambda _i, _it: self.root.after(0, self._toggle_always_on)),
+            pystray.MenuItem("Stop Screen Monitor", lambda _i, _it: self.root.after(0, self._stop_watch_clicked)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Mode: Background (Own Cursor)", lambda _i, _it: self.root.after(0, lambda: self._set_mode("background"))),
             pystray.MenuItem("Mode: Drive (Real Mouse)", lambda _i, _it: self.root.after(0, lambda: self._set_mode("drive"))),
@@ -887,6 +1053,7 @@ class FreeDiveDesktopApp:
 
     def quit_app(self) -> None:
         try:
+            self.vad.stop()
             self.ptt.stop()
             self.speaker.stop()
             self.engine.shutdown()

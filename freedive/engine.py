@@ -39,6 +39,7 @@ from freefall.types import Frame
 
 from .config_store import AppSettings
 from .fast_planner import FastOllamaPlanner, is_complex_task
+from .watcher import ScreenWatcher
 from .uia_bridge import (
     UIElementInfo,
     act_on_element,
@@ -356,6 +357,8 @@ class FreeDiveEngine:
         on_confirm_request: Callable[[str, str, Callable[[bool], None]], None],
         on_task_done: Callable[[str, str], None],
         on_stt_ready: Callable[[str, bool, str], None],
+        on_thought: Callable[[str], None] | None = None,
+        on_watch_status: Callable[[bool, str], None] | None = None,
     ) -> None:
         self.settings = settings
         self.on_state = on_state
@@ -367,6 +370,8 @@ class FreeDiveEngine:
         self.on_confirm_request = on_confirm_request
         self.on_task_done = on_task_done
         self.on_stt_ready = on_stt_ready
+        self.on_thought = on_thought
+        self.on_watch_status = on_watch_status
 
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="freedive-engine")
@@ -375,6 +380,12 @@ class FreeDiveEngine:
         self._stt_cache: dict[str, Any] = {}
         self._stt_lock = threading.Lock()
         self._fast_planner = FastOllamaPlanner()
+        self._watcher = ScreenWatcher(
+            get_model=lambda: self.settings.provider,
+            on_watch_status=self._handle_watch_status,
+            on_trigger=self._handle_watch_trigger,
+        )
+        self._watcher.start_background()
         self._current_kill: KillSwitch | None = None
         self._current_future: Any = None
         self._run_lock: asyncio.Lock | None = None
@@ -390,7 +401,27 @@ class FreeDiveEngine:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
+    def _handle_watch_status(self, active: bool, label: str) -> None:
+        if self.on_watch_status:
+            try:
+                self.on_watch_status(active, label)
+            except Exception:
+                pass
+
+    def _handle_watch_trigger(self, alert: str, action_task: str) -> None:
+        self.on_step(f"Monitor alert: {alert[:40]}", "done", 0.0)
+        self.on_say(alert)
+        if action_task and not self._busy:
+            self.run_task(action_task)
+
+    def start_watch(self, goal: str, *, action_task: str = "", continuous: bool = False) -> None:
+        self._watcher.start_watch(goal, action_task=action_task, continuous=continuous)
+
+    def stop_watch(self) -> bool:
+        return self._watcher.stop_watch()
+
     def shutdown(self) -> None:
+        self._watcher.stop_background()
         self.stop_current("app closing")
         try:
             fut = asyncio.run_coroutine_threadsafe(self._fast_planner.close(), self._loop)
@@ -573,6 +604,48 @@ class FreeDiveEngine:
             flags=_re.I,
         ).rstrip("?.!").strip()
 
+        # Check continuous Screen Monitoring / Watch commands FIRST ("watch my screen...", "tell me when...", "stop watching")
+        if _re.match(r"^(?:stop|cancel|end|turn\s+off)\s+(?:watching|monitoring|the\s+watch|the\s+monitor)\b", clean_cmd, _re.I):
+            had = self.stop_watch()
+            reply = "Stopped monitoring your screen." if had else "I wasn't watching anything right now."
+            self.on_say(reply)
+            self.on_step(reply, "done", 0.05)
+            self.on_state("done", "Done")
+            self.on_task_done("done", reply)
+            self._busy = False
+            return
+
+        m_watch = _re.match(
+            r"^(?:(?:keep\s+)?(?:watch|monitor)(?:ing)?(?:\s+(?:my\s+screen|this\s+page|this|for))?\s+|"
+            r"(?:tell|alert|notify|let)\s+me\s+(?:know\s+)?(?:when|if|as\s+soon\s+as)\s+)(.+)$",
+            clean_cmd,
+            _re.I,
+        )
+        if m_watch and not guide:
+            raw_watch = m_watch.group(1).strip()
+            continuous = bool(_re.search(r"\b(?:keep|always|whenever|every\s+time|continuously)\b", clean_cmd, _re.I))
+            action_task = ""
+            # Split optional follow-up action ("... and click Skip Ad" / "and click Skip Ad whenever it pops up")
+            m_act = _re.search(r"(?:^|\s+)(?:and|then)\s+((?:click|press|open|pause|play|close|type|scroll)\b.+)$", raw_watch, _re.I)
+            if m_act:
+                full_act = m_act.group(1).strip()
+                action_task = _re.sub(r"\s+(?:whenever|when|if|as\s+soon\s+as|every\s+time)\b.*$", "", full_act, flags=_re.I).strip()
+                goal_text = raw_watch[: m_act.start()].strip() or full_act
+            else:
+                goal_text = _re.sub(r"^(?:and\s+)?(?:tell|alert|notify|let)\s+me\s+(?:know\s+)?(?:when|if)\s+", "", raw_watch, flags=_re.I).strip()
+            self.start_watch(goal_text, action_task=action_task, continuous=continuous)
+            reply = (
+                f'Watching continuously for "{goal_text[:50]}"'
+                + (f' — will "{action_task[:40]}" when seen.' if action_task else ".")
+            )
+            self.on_say(reply)
+            self.on_step(reply, "done", 0.05)
+            self._record_recent(norm_task, reply)
+            self.on_state("done", "Watching…")
+            self.on_task_done("done", reply)
+            self._busy = False
+            return
+
         # 0. FAST EXACT UIA & INSTANT APP/SITE LAUNCH PATH (0.1–0.3s)
         # Skipped for multi-step complex tasks so they run the full Plan-and-Execute loop instead of stopping after step 1.
         complex_task = (not guide) and is_complex_task(norm_task)
@@ -604,10 +677,12 @@ class FreeDiveEngine:
                         return
                     ok_open, _kind, opened_lbl = await asyncio.to_thread(open_target, cand)
                     if ok_open:
-                        self._record_recent(norm_task, f'Opened "{opened_lbl}"')
+                        msg = f'Opened {opened_lbl}.'
+                        self._record_recent(norm_task, msg)
                         self.on_step(f'Opened "{opened_lbl}"', "done", 0.15)
+                        self.on_say(msg)
                         self.on_state("done", "Done")
-                        self.on_task_done("done", f'Opened "{opened_lbl}"')
+                        self.on_task_done("done", msg)
                         self._busy = False
                         return
 
@@ -793,6 +868,15 @@ class FreeDiveEngine:
 
             model_name = self.settings.provider.split(":", 1)[1].strip()
             recent_ctx = self._get_recent_context()
+            recent_act = self._watcher.recent_activity(limit=5)
+            spoke_during_run = False
+
+            def _tracked_say(txt: str) -> None:
+                nonlocal spoke_during_run
+                spoke_during_run = True
+                self.on_say(txt)
+
+            executor.on_say = _tracked_say
             try:
                 status, summary = await self._fast_planner.run(
                     model=model_name,
@@ -806,11 +890,15 @@ class FreeDiveEngine:
                     target_hwnd=target_hwnd,
                     language=self.settings.stt_language,
                     recent_context=recent_ctx,
+                    recent_activity=recent_act,
                     on_state=self.on_state,
                     on_step=self.on_step,
+                    on_thought=self.on_thought,
                 )
                 if status == "done":
                     self._record_recent(norm_task, summary)
+                    if not spoke_during_run and summary and summary.strip().lower() not in ("ok", "done", "completed", "answered"):
+                        self.on_say(summary)
                     self.on_state("done", "Done")
                     self.on_task_done("done", summary)
                 elif status == "stopped":

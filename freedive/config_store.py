@@ -98,6 +98,9 @@ class AppSettings:
     speak_replies: bool = True
     show_companion: bool = False
     confirmations: bool = False
+    always_on_mic: bool = False
+    wake_word_only: bool = False
+    auto_start: bool = False
     max_edge: int = 512
     api_keys: dict[str, str] = field(default_factory=dict)
 

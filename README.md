@@ -15,11 +15,13 @@ Vision encoders on local GPUs typically spend 5–25 seconds just encoding a scr
 
 ## Features
 
-- **Background Mode (Own Coral Cursor):** Clicks, types, and scrolls via Windows UI Automation (`InvokePattern`, `ValuePattern`, `PostMessage`, plus a ~25ms atomic click-and-restore fallback for Chromium web pages) while keeping your physical mouse where you left it.
-- **4 Operating Modes:** `Background` | `Drive` | `Guide` (draws arrows/circles/highlights on screen without clicking) | `Dry-run`.
-- **100% On-Device Voice Control:** Hold **`Ctrl + Space`** to talk (powered by local ONNX Whisper `small` / `turbo`), release to execute, press **`Esc` twice** anytime as a global kill switch.
-- **Capture-Excluded Overlays:** The dark popover, floating coral companion, speech-bubble toast, and guide ink all use `WDA_EXCLUDEFROMCAPTURE` so the AI sees your apps cleanly without occluding itself.
-- **Multi-Monitor Ready:** Automatically captures and targets whichever monitor holds your active window.
+- **Always-On Hands-Free AI Assistant (`🎙 Live`):** Toggle hands-free adaptive Voice Activity Detection right from the header (with optional `"FreeDive"` wake word and automatic TTS echo-suppression so it never hears itself), plus optional Windows Auto-Start.
+- **Continuous Screen Monitoring (`Watch`):** Tell FreeDive *"Watch my screen and tell me when the download finishes"* or *"Keep watching and click Skip Ad whenever it pops up"*. Uses 0.4ms 16×16 perceptual screen-diff gating (0% GPU while static) + live UIA/Vision verification and passive window-activity tracking.
+- **Smart Navigation & Live Feedback:** Direct `youtube_search`, `web_search`, `scroll_find`, browser `back`/`forward`/`refresh`/`new_tab`, live `💭 Thought` display, spoken + toast completion summaries, and cross-request short-term memory.
+- **1-Click Language Selector (`🌐 EN / AR / Auto / 13 languages`):** Instant 0ms Whisper STT switching + cross-language AI planner hints.
+- **Background Mode (Own Cursor):** Clicks, types, and scrolls via Windows UI Automation (`InvokePattern`, `ValuePattern`, `SendInput`, plus ~25ms atomic click-and-restore for Chromium) without hijacking your physical mouse.
+- **4 Operating Modes:** `Background` | `Drive` | `Guide` (draws arrows/circles/highlights without clicking) | `Dry-run`.
+- **Capture-Excluded Overlays & Multi-Monitor Ready:** Uses `WDA_EXCLUDEFROMCAPTURE` and automatically targets whichever monitor holds your active window.
 
 ## Quick Start (Windows 10/11)
 

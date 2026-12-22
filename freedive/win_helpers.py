@@ -380,8 +380,15 @@ class LocalSpeaker:
         self._lock = threading.Lock()
         self._q: queue.Queue[str | None] = queue.Queue()
         self._enabled = True
-        self._thread = threading.Thread(target=self._worker, daemon=True, name="freefall-tts")
+        self._speaking_until = 0.0
+        self._thread = threading.Thread(target=self._worker, daemon=True, name="freedive-tts")
         self._thread.start()
+
+    @property
+    def speaking(self) -> bool:
+        with self._lock:
+            active = self._proc is not None and self._proc.poll() is None
+        return active or (time.monotonic() < self._speaking_until)
 
     @property
     def enabled(self) -> bool:
@@ -443,6 +450,8 @@ class LocalSpeaker:
             finally:
                 with self._lock:
                     self._proc = None
+                # 0.45s acoustic cooldown so Always-On mic doesn't hear TTS echo
+                self._speaking_until = time.monotonic() + 0.45
 
 
 # ---------------------------------------------------------------------------
@@ -610,3 +619,166 @@ class MicRecorder:
             except Exception:
                 pass
         return b"".join(self._chunks)
+
+
+# ---------------------------------------------------------------------------
+# Always-On Hands-Free Voice Activity Detector (VAD)
+# ---------------------------------------------------------------------------
+
+
+class ContinuousVoiceMonitor:
+    """Always-on hands-free listener using lightweight adaptive RMS voice activity detection."""
+
+    def __init__(
+        self,
+        *,
+        on_utterance: Callable[[bytes, int], None],
+        on_speech_start: Callable[[], None] | None = None,
+        on_level: Callable[[float], None] | None = None,
+        should_pause: Callable[[], bool] | None = None,
+        rate: int = 16000,
+    ) -> None:
+        self.on_utterance = on_utterance
+        self.on_speech_start = on_speech_start
+        self.on_level = on_level
+        self.should_pause = should_pause
+        self.rate = rate
+        self._stream = None
+        self._lock = threading.Lock()
+        self._running = False
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def start(self) -> tuple[bool, str]:
+        with self._lock:
+            if self._running:
+                return True, ""
+            try:
+                import collections
+                import numpy as np
+                import sounddevice as sd
+            except Exception as exc:
+                return False, f"Microphone library unavailable: {exc}"
+
+            block = 1024  # ~64ms at 16 kHz
+            pre_buf: collections.deque[bytes] = collections.deque(maxlen=7)  # ~0.45s pre-roll
+            speech_chunks: list[bytes] = []
+            in_speech = False
+            silence_blocks = 0
+            noise_floor = 0.012
+            max_blocks = int(12.0 * self.rate / block)
+
+            def _cb(indata, frames, time_info, status):
+                nonlocal in_speech, silence_blocks, noise_floor, speech_chunks
+                if not self._running:
+                    return
+                if self.should_pause and self.should_pause():
+                    if in_speech:
+                        in_speech = False
+                        speech_chunks = []
+                        silence_blocks = 0
+                    pre_buf.clear()
+                    return
+
+                pcm = bytes(indata)
+                try:
+                    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                    rms = float(math.sqrt(float(np.mean(samples * samples)))) if samples.size else 0.0
+                except Exception:
+                    rms = 0.0
+
+                if self.on_level:
+                    try:
+                        self.on_level(min(1.0, rms * 9.0))
+                    except Exception:
+                        pass
+
+                thresh = max(0.022, min(0.09, noise_floor * 2.8))
+                if not in_speech:
+                    # Slowly track ambient room noise floor when quiet
+                    noise_floor = noise_floor * 0.96 + min(rms, 0.04) * 0.04
+                    pre_buf.append(pcm)
+                    if rms >= thresh:
+                        in_speech = True
+                        silence_blocks = 0
+                        speech_chunks = list(pre_buf)
+                        pre_buf.clear()
+                        if self.on_speech_start:
+                            try:
+                                self.on_speech_start()
+                            except Exception:
+                                pass
+                else:
+                    speech_chunks.append(pcm)
+                    if rms < thresh * 0.65:
+                        silence_blocks += 1
+                    else:
+                        silence_blocks = 0
+                    # End of utterance after ~1.05s silence (16 blocks) or 12s max
+                    if silence_blocks >= 16 or len(speech_chunks) >= max_blocks:
+                        audio = b"".join(speech_chunks)
+                        in_speech = False
+                        speech_chunks = []
+                        silence_blocks = 0
+                        # Require at least ~0.45s of captured audio
+                        if len(audio) >= int(self.rate * 2 * 0.45):
+                            try:
+                                self.on_utterance(audio, self.rate)
+                            except Exception:
+                                pass
+
+            try:
+                self._stream = sd.RawInputStream(
+                    samplerate=self.rate,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=block,
+                    callback=_cb,
+                )
+                self._stream.start()
+                self._running = True
+                return True, ""
+            except Exception as exc:
+                self._stream = None
+                self._running = False
+                return False, f"Could not open microphone: {exc}"
+
+    def stop(self) -> None:
+        with self._lock:
+            self._running = False
+            stream = self._stream
+            self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        if self.on_level:
+            try:
+                self.on_level(0.0)
+            except Exception:
+                pass
+
+
+def set_windows_autostart(enabled: bool) -> tuple[bool, str]:
+    """Enable or disable starting FreeDive automatically on Windows sign-in (HKCU Run key)."""
+    try:
+        import sys
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                cmd = f'"{sys.executable}" -m freedive'
+                winreg.SetValueEx(k, "FreeDive", 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(k, "FreeDive")
+                except FileNotFoundError:
+                    pass
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)

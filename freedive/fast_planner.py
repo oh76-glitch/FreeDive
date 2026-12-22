@@ -23,6 +23,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from urllib.parse import quote_plus
+
 import httpx
 import mss
 from PIL import Image
@@ -33,8 +35,8 @@ from freefall.safety import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 
 from .config_store import LANGUAGE_NAMES
-from .uia_bridge import focus_window_by_name, list_open_windows
-from .win_helpers import get_foreground_hwnd
+from .uia_bridge import bg_scroll_point, focus_window_by_name, list_open_windows, snapshot_elements
+from .win_helpers import get_foreground_hwnd, open_target
 
 TRACE_PATH = Path.home() / ".freedive" / "trace.log"
 
@@ -139,21 +141,24 @@ think: short reason (always 1 line first)
 press #N           (click element #N ONLY if its exact quoted name in UI matches your target — NO trailing text after #N!)
 type #N "text"     (type into field #N; search/address fields auto-press Enter)
 type "text"        (type into currently focused editor/field)
-press KEY          (return, tab, escape, space, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+f4, backspace)
-open "AppOrURL"    (launch Windows app, folder, or https:// URL directly — prefer this over typing URLs into address bars!)
+press KEY          (return, tab, escape, space, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+left, alt+right, f5, alt+f4, backspace)
+open "AppOrURL"    (launch Windows app, folder, or https:// URL directly)
+youtube_search "q" (jump directly to YouTube search results in 1 step!)
+web_search "q"     (jump directly to Google search results in 1 step!)
+scroll_find "text" (scroll down until a button/link/video matching "text" appears)
 focus "WindowName" (switch to an open window)
 scroll 500 500 0 360   (positive=down, negative=up)
 wait 1000          (wait ms for loading)
 note "fact"        (save a fact to Memory)
 say "reply"        (talk/answer naturally to the user)
 need_vision        (output this when the target is visual and NOT listed in UI, e.g. video thumbnail, picture, icon, or visual question)
-done "summary"     (emit IMMEDIATELY once the user's goal is achieved)
+done "brief feedback"  (emit IMMEDIATELY once finished, with a natural 3-10 word summary of what you did!)
 
 Rules:
-- If the user is chatting, greeting you, checking the mic ("can you hear me?", "hello", "thanks"), or asking a question answered by the screen: DO NOT click anything! Reply naturally with `say "..."` then `done "ok"`.
-- NEVER repeat anything listed in "Already completed". Move to the NEXT unfinished step, or emit `done "ok"` if done!
+- If the user is chatting, greeting you, checking the mic ("can you hear me?", "hello", "thanks"), or asking a question answered by the screen or Recent activity: DO NOT click anything! Reply naturally with `say "..."` then `done "answered"`.
+- NEVER repeat anything listed in "Already completed". Move to the NEXT unfinished step, or emit `done "..."` if done!
 - NEVER guess a random `#N` element. If the target isn't in UI:, output `need_vision`.
-- For opening apps/websites (YouTube, Google, Notepad, Chrome, Epic Games), prefer `open "https://youtube.com"` or `open "Notepad"` directly."""
+- For searching YouTube or Google, prefer `youtube_search "query"` or `web_search "query"` directly (10x faster than clicking search bars!)."""
 
 VISION_SYSTEM_PROMPT = """You are FreeDive, a smart Windows assistant using the screenshot (0-1000 grid: 0,0 top-left, 1000,1000 bottom-right).
 Start with ONE short `think:` line (max 14 words), then output ONE command (or `type "text"` + `press return`). No markdown.
@@ -331,6 +336,15 @@ def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
     m_focus = re.match(r'^focus\s+["\'](.+)["\']$', line, re.I)
     if m_focus:
         return ("focus", m_focus.group(1).strip()[:80])
+    m_yt = re.match(r'^youtube_search\s+["\'](.+)["\']$', line, re.I)
+    if m_yt:
+        return ("youtube_search", m_yt.group(1).strip()[:120])
+    m_ws = re.match(r'^web_search\s+["\'](.+)["\']$', line, re.I)
+    if m_ws:
+        return ("web_search", m_ws.group(1).strip()[:120])
+    m_sf = re.match(r'^scroll_find\s+["\'](.+)["\']$', line, re.I)
+    if m_sf:
+        return ("scroll_find", m_sf.group(1).strip()[:80])
     m_wait = re.match(r"^(?:wait|sleep)\s+(\d+)(?:\s*ms)?$", line, re.I)
     if m_wait:
         ms = max(100, min(4000, int(m_wait.group(1))))
@@ -344,6 +358,19 @@ def _normalize_line(
     line = raw.strip().strip("`").lstrip("-*• ").strip()
     if not line:
         return None
+
+    # 0. Navigation shorthand aliases (`back`, `forward`, `refresh`, `new_tab`, `close_tab`)
+    nav_map = {
+        "back": "press alt+left",
+        "forward": "press alt+right",
+        "refresh": "press f5",
+        "reload": "press f5",
+        "new_tab": "press ctrl+t",
+        "close_tab": "press ctrl+w",
+        "switch_tab": "press ctrl+tab",
+    }
+    if line.lower() in nav_map:
+        line = nav_map[line.lower()]
 
     # 1. Strip trailing quoted label after `press #25 "Home"` or `click #8 "Address bar"` (real 4B failure mode!)
     m_el_lbl = re.match(r"^(press|click|focus)\s+(#\d+)\s+[\"'].*[\"']$", line, re.I)
@@ -547,6 +574,7 @@ class FastOllamaPlanner:
         live: bool,
         cur_target_hwnd: int,
         on_step: Callable[[str, str, float], None] | None,
+        on_thought: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         user_msg: dict[str, Any] = {"role": "user", "content": user_prompt}
         if b64_img is not None:
@@ -598,6 +626,8 @@ class FastOllamaPlanner:
                 kind, val = meta
                 if kind == "think":
                     thought_text = str(val)
+                    if on_thought and thought_text:
+                        on_thought(thought_text)
                     return False
                 if kind == "step_done":
                     return acted
@@ -607,6 +637,73 @@ class FastOllamaPlanner:
                     if on_step:
                         on_step(f'Noted: "{str(val)[:34]}"', "done", 0.0)
                     return False
+                if kind in ("youtube_search", "web_search"):
+                    if acted:
+                        return True
+                    q = str(val)
+                    skey = f"{kind}:{q.lower()}"
+                    if skey in seen_task_keys:
+                        duplicate_blocked.append(f'{kind} "{q}"')
+                        return False
+                    url = (
+                        f"https://www.youtube.com/results?search_query={quote_plus(q)}"
+                        if kind == "youtube_search"
+                        else f"https://www.google.com/search?q={quote_plus(q)}"
+                    )
+                    t_s = time.perf_counter()
+                    if live:
+                        ok_u, _k, _lbl = await asyncio.to_thread(open_target, url)
+                        if ok_u:
+                            new_fg = await _wait_for_opened_window(cur_target_hwnd, "chrome", timeout_s=2.0)
+                            if new_fg:
+                                retarget_hwnd = new_fg
+                    else:
+                        ok_u = True
+                    if ok_u:
+                        acted = True
+                        last_verb = "open"
+                        seen_task_keys.add(skey)
+                        turn_keys.add(skey)
+                        turn_cmds.append(f'{kind} "{q}"')
+                        history.append(f'Turn {turn}: {kind} "{q}" (ok)')
+                        if on_step:
+                            where = "YouTube" if kind == "youtube_search" else "Google"
+                            lbl = f'Searched {where} for "{q[:26]}"' + ("" if live else " (dry-run)")
+                            on_step(lbl, "done", time.perf_counter() - t_s)
+                        return True
+                    return False
+                if kind == "scroll_find":
+                    if acted:
+                        return True
+                    needle = str(val).lower()
+                    t_sf = time.perf_counter()
+                    found_name = ""
+                    if live:
+                        cx = (frame.display.x + frame.display.width_pt * 0.5) if frame.display else 960.0
+                        cy = (frame.display.y + frame.display.height_pt * 0.5) if frame.display else 540.0
+                        for _attempt in range(4):
+                            await asyncio.to_thread(bg_scroll_point, cx, cy, 420)
+                            await asyncio.sleep(0.35)
+                            _t2, infos2, _w2 = await asyncio.to_thread(
+                                snapshot_elements,
+                                fallback_hwnd=cur_target_hwnd,
+                                limit=36,
+                                budget_s=0.30,
+                            )
+                            for inf in infos2.values():
+                                if needle in (inf.name or "").lower():
+                                    found_name = inf.name
+                                    break
+                            if found_name:
+                                break
+                    acted = True
+                    last_verb = "scroll"
+                    turn_cmds.append(f'scroll_find "{val}"')
+                    status_str = f'found "{found_name[:35]}"' if found_name else "scrolled down"
+                    history.append(f'Turn {turn}: scroll_find "{val}" ({status_str})')
+                    if on_step:
+                        on_step(f'Scrolled for "{str(val)[:24]}" ({status_str})', "done", time.perf_counter() - t_sf)
+                    return True
                 if kind == "focus":
                     if acted:
                         return True
@@ -800,9 +897,11 @@ class FastOllamaPlanner:
         target_hwnd: int = 0,
         language: str = "en",
         recent_context: list[str] | None = None,
+        recent_activity: list[str] | None = None,
         max_turns: int | None = None,
         on_state: Callable[[str, str], None] | None = None,
         on_step: Callable[[str, str, float], None] | None = None,
+        on_thought: Callable[[str], None] | None = None,
     ) -> tuple[str, str]:
         """Run an adaptive human-aware loop: 1-step fast lane for simple tasks, Plan-and-Execute for complex ones."""
         client = await self._http()
@@ -911,6 +1010,8 @@ class FastOllamaPlanner:
                     parts.append("Open windows: " + ", ".join(t[:32] for _h, t in open_wins))
                 if recent_context:
                     parts.append("Recent conversation:\n" + "\n".join(recent_context[-2:]))
+                if recent_activity:
+                    parts.append("Recent screen activity: " + " -> ".join(recent_activity[-4:]))
                 parts.append(f"Task: {task_text}")
                 if plan:
                     parts.append("Plan: " + " -> ".join(f"{i + 1}. {s}" for i, s in enumerate(plan)))
@@ -953,6 +1054,7 @@ class FastOllamaPlanner:
                     live=live,
                     cur_target_hwnd=target_hwnd,
                     on_step=on_step,
+                    on_thought=on_thought,
                 )
                 if outcome.get("stopped"):
                     return "stopped", "Stopped"
@@ -989,6 +1091,7 @@ class FastOllamaPlanner:
                     live=live,
                     cur_target_hwnd=target_hwnd,
                     on_step=on_step,
+                    on_thought=on_thought,
                 )
                 if outcome.get("stopped"):
                     return "stopped", "Stopped"
