@@ -96,7 +96,7 @@ class AppSettings:
     mode: str = "background"  # background | drive | guide | dry-run
     hotkey: str = "ctrl+space"
     speak_replies: bool = True
-    show_companion: bool = False
+    show_companion: bool = True
     confirmations: bool = False
     always_on_mic: bool = False
     wake_word_only: bool = False

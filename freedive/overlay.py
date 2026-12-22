@@ -13,6 +13,8 @@ TRANS_KEY = "#010101"
 
 CORAL = "#F06A3E"
 CORAL_LIGHT = "#FF9873"
+GREEN = "#22C55E"
+GREEN_LIGHT = "#86EFAC"
 AMBER = "#F5B731"
 ROSE = "#E84C65"
 EMERALD = "#34D399"
@@ -173,29 +175,29 @@ class CompanionOverlay:
         c.delete("all")
         cx, cy = self.ORB_CX, self.ORB_CY
 
-        # 1. Outer state rings
+        # 1. Outer state rings (vibrant green theme)
         if self.state == "listening":
             pulse = 1.0 + 0.18 * math.sin(self._phase * 1.4) + self.mic_level * 0.65
             r1 = 26 * pulse
             r2 = 38 * pulse
-            c.create_oval(cx - r2, cy - r2, cx + r2, cy + r2, outline="#592C1E", width=3)
-            c.create_oval(cx - r1, cy - r1, cx + r1, cy + r1, outline="#A84A2B", width=3)
+            c.create_oval(cx - r2, cy - r2, cx + r2, cy + r2, outline="#14532D", width=3)
+            c.create_oval(cx - r1, cy - r1, cx + r1, cy + r1, outline="#16A34A", width=3)
         elif self.state == "thinking":
             r = 25 + 4 * math.sin(self._phase * 1.6)
-            c.create_oval(cx - r, cy - r, cx + r, cy + r, outline="#6B4235", width=2)
+            c.create_oval(cx - r, cy - r, cx + r, cy + r, outline="#15803D", width=2)
         elif self.state == "working":
             age = now - self._click_flash_t
             if age < 0.75:
                 r = 16 + age * 46
-                c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=CORAL_LIGHT, width=2)
+                c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=GREEN_LIGHT, width=2)
 
-        # 2. Iconic Freefall teardrop pointer
+        # 2. FreeDive green teardrop pointer
         if self.state == "paused":
             fill, highlight = AMBER, "#FCD77F"
         elif self.state == "error":
             fill, highlight = ROSE, "#F7899A"
         else:
-            fill, highlight = CORAL, CORAL_LIGHT
+            fill, highlight = GREEN, GREEN_LIGHT
 
         # Pointed beak top-left + round orb
         r = 15
@@ -240,13 +242,13 @@ class CompanionOverlay:
         # 3. Status pill below orb (hidden in Idle to stay unobtrusive)
         if self.state != "idle":
             dot_color = {
-                "listening": CORAL,
-                "thinking": CORAL,
-                "working": CORAL,
+                "listening": GREEN,
+                "thinking": GREEN,
+                "working": GREEN,
                 "paused": AMBER,
                 "error": ROSE,
                 "done": EMERALD,
-            }.get(self.state, CORAL)
+            }.get(self.state, GREEN)
 
             text = self.label or self.state.capitalize()
             if len(text) > 28:
@@ -337,13 +339,13 @@ class GuideInkOverlay:
             self.canvas.create_line(
                 x1, y1, mx, my, x2, y2,
                 smooth=True,
-                fill=CORAL_LIGHT,
+                fill=GREEN_LIGHT,
                 width=2.5,
                 dash=(6, 6),
             )
         )
-        ids.append(self.canvas.create_oval(x2 - 18, y2 - 18, x2 + 18, y2 + 18, outline=CORAL, width=2.5))
-        ids.append(self.canvas.create_oval(x2 - 5, y2 - 5, x2 + 5, y2 + 5, fill=CORAL, outline="#FFFFFF", width=1.5))
+        ids.append(self.canvas.create_oval(x2 - 18, y2 - 18, x2 + 18, y2 + 18, outline=GREEN, width=2.5))
+        ids.append(self.canvas.create_oval(x2 - 5, y2 - 5, x2 + 5, y2 + 5, fill=GREEN, outline="#FFFFFF", width=1.5))
 
         def _cleanup() -> None:
             for item_id in ids:
