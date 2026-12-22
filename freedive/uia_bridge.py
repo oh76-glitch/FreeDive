@@ -587,7 +587,9 @@ def try_fast_uia_task(
                 )
             )
             if not dry_run:
-                os.startfile(url)
+                from .win_helpers import open_url_in_chrome
+
+                open_url_in_chrome(url)
             return {
                 "step": f"Opened {site} in browser" if not dry_run else f"Would open {url}",
                 "x": 960.0,
@@ -670,13 +672,15 @@ def try_fast_uia_task(
                     url = dest if re.match(r"^https?://", dest, re.I) else (
                         "https://" + dest if ("." in dest and " " not in dest) else f"https://www.google.com/search?q={quote_plus(dest)}"
                     )
-                    os.startfile(url)
+                    from .win_helpers import open_url_in_chrome
+
+                    open_url_in_chrome(url)
                 elif new_tab_ctrl is not None:
                     _invoke_control(new_tab_ctrl)
                 elif win is not None:
-                    import os
+                    from .win_helpers import open_url_in_chrome
 
-                    os.startfile("https://www.google.com")
+                    open_url_in_chrome("https://www.google.com")
             lbl = f'Opened new tab → "{dest}"' if dest else "Opened a new tab"
             return {
                 "step": lbl if not dry_run else f"Would: {lbl}",

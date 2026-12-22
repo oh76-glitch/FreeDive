@@ -197,6 +197,55 @@ def find_installed_app(name: str) -> bool:
     return False
 
 
+_CHROME_EXE_CACHE: str | None = None
+
+
+def find_chrome_exe() -> str | None:
+    """Dynamically locate Google Chrome executable on Windows (Registry App Paths -> PATH -> install dirs)."""
+    global _CHROME_EXE_CACHE
+    if _CHROME_EXE_CACHE is not None:
+        return _CHROME_EXE_CACHE or None
+    try:
+        import winreg
+
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe") as k:
+                    val, _ = winreg.QueryValueEx(k, "")
+                    p = str(val).strip().strip('"')
+                    if p and Path(p).is_file():
+                        _CHROME_EXE_CACHE = p
+                        return p
+            except Exception:
+                continue
+    except Exception:
+        pass
+    exe = shutil.which("chrome") or shutil.which("chrome.exe")
+    if exe and Path(exe).is_file():
+        _CHROME_EXE_CACHE = exe
+        return exe
+    for base in (
+        os.environ.get("ProgramFiles", r"C:\Program Files"),
+        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        os.environ.get("LOCALAPPDATA", ""),
+    ):
+        cand = Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"
+        if cand.is_file():
+            _CHROME_EXE_CACHE = str(cand)
+            return str(cand)
+    _CHROME_EXE_CACHE = ""
+    return None
+
+
+def open_url_in_chrome(url: str) -> None:
+    """Open an http/https URL directly in Google Chrome (avoiding Avast/other system defaults)."""
+    chrome = find_chrome_exe()
+    if chrome:
+        subprocess.Popen([chrome, url], creationflags=subprocess.DETACHED_PROCESS)
+    else:
+        os.startfile(url)
+
+
 def open_target(raw: str) -> tuple[bool, str, str]:
     """Autonomously open ANY app, website, folder, or user file on Windows (zero hardcoded app paths!).
 
@@ -213,9 +262,11 @@ def open_target(raw: str) -> tuple[bool, str, str]:
     # 1. Explicit web / mailto links
     if low.startswith(("https://", "http://", "mailto:")):
         try:
-            os.startfile(target)
-            kind = "draft" if low.startswith("mailto:") else "url"
-            return True, kind, target
+            if low.startswith("mailto:"):
+                os.startfile(target)
+                return True, "draft", target
+            open_url_in_chrome(target)
+            return True, "url", target
         except Exception as exc:
             return False, f"could not open link: {exc}", target
 
@@ -223,7 +274,7 @@ def open_target(raw: str) -> tuple[bool, str, str]:
     if " " not in target and _DOMAIN_RE.match(target):
         url = "https://" + target
         try:
-            os.startfile(url)
+            open_url_in_chrome(url)
             return True, "url", url
         except Exception as exc:
             return False, f"could not open {url}: {exc}", url
@@ -232,7 +283,7 @@ def open_target(raw: str) -> tuple[bool, str, str]:
     if low in _KNOWN_WEBSITES:
         url = _KNOWN_WEBSITES[low]
         try:
-            os.startfile(url)
+            open_url_in_chrome(url)
             return True, "url", target
         except Exception as exc:
             return False, f"could not open {url}: {exc}", target
