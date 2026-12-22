@@ -443,20 +443,36 @@ class FreeDiveEngine:
         except Exception as exc:
             self.on_stt_ready(spec, False, str(exc))
 
+    def set_language(self, lang_code: str) -> None:
+        """Immediately switch active language for cached Whisper STT and AI planner (0ms, no reload)."""
+        code = (lang_code or "auto").strip().lower()
+        self.settings.stt_language = code
+        hint = "" if code in ("", "auto") else code
+        with self._stt_lock:
+            for stt in self._stt_cache.values():
+                if hasattr(stt, "language_hint"):
+                    stt.language_hint = hint
+
     def _get_or_load_stt(self, spec: str):
+        hint = "" if self.settings.stt_language in ("", "auto") else self.settings.stt_language
         with self._stt_lock:
             if spec in self._stt_cache:
-                return self._stt_cache[spec]
+                stt = self._stt_cache[spec]
+                if hasattr(stt, "language_hint"):
+                    stt.language_hint = hint
+                return stt
             cfg = load_config(
                 None,
                 {
                     "provider": self.settings.provider,
                     "decider": self.settings.decider,
                     "stt": spec,
-                    "stt_language": "" if self.settings.stt_language == "auto" else self.settings.stt_language,
+                    "stt_language": hint,
                 },
             )
             stt = make_stt(spec, cfg)
+            if hasattr(stt, "language_hint"):
+                stt.language_hint = hint
             self._stt_cache[spec] = stt
             return stt
 
@@ -700,6 +716,7 @@ class FreeDiveEngine:
                     guide=guide,
                     get_elements=_get_fast_elements,
                     target_hwnd=target_hwnd,
+                    language=self.settings.stt_language,
                     on_state=self.on_state,
                     on_step=self.on_step,
                 )

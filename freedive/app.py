@@ -17,6 +17,8 @@ from .config_store import (
     PROVIDER_PRESETS,
     STT_PRESETS,
     AppSettings,
+    language_display,
+    language_short,
     load_settings,
     save_settings,
 )
@@ -164,6 +166,34 @@ class FreeDiveDesktopApp:
         title.pack(side="left")
         title.bind("<Button-1>", self._start_drag)
         title.bind("<B1-Motion>", self._do_drag)
+
+        # Quick 1-click Language Selector Pill right on the main popover!
+        self.lang_pill = tk.Label(
+            hdr,
+            text=f"🌐 {language_short(self.settings.stt_language)} ▾",
+            fg=CORAL,
+            bg="#23252C",
+            font=("Segoe UI Semibold", 8),
+            padx=7,
+            pady=2,
+            cursor="hand2",
+        )
+        self.lang_pill.pack(side="left", padx=(8, 0))
+        self.lang_pill.bind("<Button-1>", self._open_lang_menu)
+
+        self._lang_menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            activebackground=CORAL,
+            activeforeground="#FFFFFF",
+            bd=1,
+            relief="flat",
+            font=("Segoe UI", 9),
+        )
+        for label, code in LANGUAGE_PRESETS:
+            self._lang_menu.add_command(label=label, command=lambda c=code: self._set_language(c))
 
         hide_btn = tk.Label(hdr, text="—", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 11), cursor="hand2", padx=6)
         hide_btn.pack(side="right")
@@ -396,12 +426,12 @@ class FreeDiveDesktopApp:
         row.pack(fill="x", pady=(0, 6))
         c1 = tk.Frame(row, bg=BG_CARD)
         c1.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        tk.Label(c1, text="Voice Language", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8)).pack(anchor="w")
-        self.lang_var = tk.StringVar(value=self.settings.stt_language)
+        tk.Label(c1, text="Voice & AI Language", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8)).pack(anchor="w")
+        self.lang_var = tk.StringVar(value=language_display(self.settings.stt_language))
         ttk.Combobox(
             c1,
             textvariable=self.lang_var,
-            values=[code for _, code in LANGUAGE_PRESETS],
+            values=[lbl for lbl, _code in LANGUAGE_PRESETS],
             state="readonly",
             style="Dark.TCombobox",
         ).pack(fill="x", pady=(2, 0))
@@ -534,8 +564,33 @@ class FreeDiveDesktopApp:
             )
         self.mode_desc_lbl.configure(text=MODE_DESC.get(self.settings.mode, ""))
 
+    def _open_lang_menu(self, event=None) -> None:
+        try:
+            x = self.lang_pill.winfo_rootx()
+            y = self.lang_pill.winfo_rooty() + self.lang_pill.winfo_height() + 2
+            self._lang_menu.tk_popup(x, y)
+        finally:
+            self._lang_menu.grab_release()
+
+    def _lang_code_from_display(self, val: str) -> str:
+        s = (val or "").strip()
+        for lbl, code in LANGUAGE_PRESETS:
+            if s == lbl or s.lower() == code:
+                return code
+        return "auto"
+
+    def _set_language(self, code: str) -> None:
+        self.engine.set_language(code)
+        save_settings(self.settings)
+        self.lang_var.set(language_display(code))
+        self.lang_pill.configure(text=f"🌐 {language_short(code)} ▾")
+        self._refresh_footer()
+        self._set_header_status(f"Lang: {language_short(code)}", EMERALD)
+
     def _refresh_footer(self) -> None:
-        self.model_foot_lbl.configure(text=f"{self.settings.provider}  ·  {self.settings.stt}")
+        self.model_foot_lbl.configure(
+            text=f"{self.settings.provider}  ·  {self.settings.stt}  ·  {language_short(self.settings.stt_language)}"
+        )
         self.hk_badge.configure(text=self._hotkey_label())
 
     def _toggle_settings(self) -> None:
@@ -551,7 +606,9 @@ class FreeDiveDesktopApp:
         old_prov = self.settings.provider
         self.settings.provider = self.provider_var.get().strip() or "ollama:qwen3-vl:4b-instruct"
         self.settings.stt = self.stt_var.get().strip() or "whisper:small"
-        self.settings.stt_language = self.lang_var.get().strip() or "auto"
+        self.settings.stt_language = self._lang_code_from_display(self.lang_var.get())
+        self.engine.set_language(self.settings.stt_language)
+        self.lang_pill.configure(text=f"🌐 {language_short(self.settings.stt_language)} ▾")
         self.settings.hotkey = self.hk_var.get().strip() or "ctrl+space"
         self.settings.speak_replies = bool(self.speak_var.get())
         self.settings.show_companion = bool(self.companion_var.get())

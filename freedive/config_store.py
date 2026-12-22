@@ -34,16 +34,49 @@ HOTKEY_PRESETS = [
 ]
 
 LANGUAGE_PRESETS = [
-    ("Auto-detect", "auto"),
     ("English (en)", "en"),
-    ("Arabic (ar)", "ar"),
-    ("French (fr)", "fr"),
-    ("Spanish (es)", "es"),
-    ("German (de)", "de"),
-    ("Turkish (tr)", "tr"),
-    ("Chinese (zh)", "zh"),
-    ("Japanese (ja)", "ja"),
+    ("العربية — Arabic (ar)", "ar"),
+    ("Auto-detect (99 languages)", "auto"),
+    ("Français — French (fr)", "fr"),
+    ("Español — Spanish (es)", "es"),
+    ("Deutsch — German (de)", "de"),
+    ("Türkçe — Turkish (tr)", "tr"),
+    ("Русский — Russian (ru)", "ru"),
+    ("Português — Portuguese (pt)", "pt"),
+    ("हिन्दी — Hindi (hi)", "hi"),
+    ("中文 — Chinese (zh)", "zh"),
+    ("日本語 — Japanese (ja)", "ja"),
+    ("한국어 — Korean (ko)", "ko"),
 ]
+
+LANGUAGE_NAMES: dict[str, str] = {
+    "auto": "Auto-detect",
+    "en": "English",
+    "ar": "Arabic",
+    "fr": "French",
+    "es": "Spanish",
+    "de": "German",
+    "tr": "Turkish",
+    "ru": "Russian",
+    "pt": "Portuguese",
+    "hi": "Hindi",
+    "zh": "Chinese",
+    "ja": "Japanese",
+    "ko": "Korean",
+}
+
+
+def language_short(code: str) -> str:
+    c = (code or "auto").strip().lower()
+    return "AUTO" if c in ("", "auto") else c.upper()
+
+
+def language_display(code: str) -> str:
+    c = (code or "auto").strip().lower()
+    for label, preset_code in LANGUAGE_PRESETS:
+        if preset_code == c:
+            return label
+    return c.upper()
 
 KEY_ENV_MAP = {
     "openai": "OPENAI_API_KEY",

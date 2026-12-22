@@ -34,10 +34,27 @@ from freefall.elements import ElementTable
 from freefall.safety import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 
+from .config_store import LANGUAGE_NAMES
 from .uia_bridge import focus_window_by_name, list_open_windows
 from .win_helpers import get_foreground_hwnd
 
 TRACE_PATH = Path.home() / ".freedive" / "trace.log"
+
+
+def _language_hint(code: str) -> str:
+    c = (code or "auto").strip().lower()
+    if c in ("", "auto"):
+        return (
+            "Language: auto (user may speak English, Arabic, or another language). "
+            "Translate intent to matching Windows/browser UI labels and reply in the user's language."
+        )
+    if c == "en":
+        return "Language: English (en)."
+    name = LANGUAGE_NAMES.get(c, c.upper())
+    return (
+        f"Language: {name} ({c}). User commands may be in {name} or mixed {name}+English while Windows/browser UI "
+        f"labels are often in English. Translate user intent to the matching UI controls, and write say \"...\" replies in {name}."
+    )
 
 
 def _trace(msg: str) -> None:
@@ -85,12 +102,17 @@ _COMPLEX_KEYWORD_RE = re.compile(
 )
 
 
+_AR_MULTI_RE = re.compile(
+    r"(?:ثم|وبعدين|بعدين|بعدها|واكتب|واحفظ|وابحث|وشغل|وافتح|واقفل|وانسخ)"
+)
+
+
 def is_complex_task(task_text: str) -> bool:
     """Return True when a request requires multi-step planning instead of a single 1-shot shortcut."""
     t = (task_text or "").strip()
     if not t:
         return False
-    if _SEQ_RE.search(t) or _COMPLEX_KEYWORD_RE.search(t):
+    if _SEQ_RE.search(t) or _COMPLEX_KEYWORD_RE.search(t) or _AR_MULTI_RE.search(t):
         return True
     if ";" in t or ("," in t and len(t.split()) >= 7):
         verbs = set(m.group(0).lower() for m in _ACTION_VERB_RE.finditer(t))
@@ -437,7 +459,9 @@ class FastOllamaPlanner:
         client: httpx.AsyncClient,
         model: str,
         task_text: str,
+        language: str = "en",
     ) -> list[str]:
+        lang_line = f"{_language_hint(language)}\n" if language not in ("", "en") else ""
         payload = {
             "model": model,
             "stream": False,
@@ -445,7 +469,7 @@ class FastOllamaPlanner:
             "options": {"temperature": 0.0, "num_predict": 90},
             "messages": [
                 {"role": "system", "content": DECOMPOSER_SYSTEM_PROMPT},
-                {"role": "user", "content": f"Task: {task_text}"},
+                {"role": "user", "content": f"{lang_line}Task: {task_text}"},
             ],
         }
         try:
@@ -726,6 +750,7 @@ class FastOllamaPlanner:
         guide: bool,
         get_elements: Callable[[Frame, DisplayGeometry, int], Any],
         target_hwnd: int = 0,
+        language: str = "en",
         max_turns: int | None = None,
         on_state: Callable[[str, str], None] | None = None,
         on_step: Callable[[str, str, float], None] | None = None,
@@ -736,11 +761,12 @@ class FastOllamaPlanner:
         turn_limit = max_turns if max_turns is not None else (10 if complex_mode else 4)
         vision_edge = min(max_edge, 512)
         live = bool(getattr(executor, "live", True))
+        lang_hint = _language_hint(language)
 
         if _is_own_window(target_hwnd):
             target_hwnd = 0
 
-        _trace(f"=== START model={model} complex={complex_mode} live={live} task={task_text!r} ===")
+        _trace(f"=== START model={model} lang={language} complex={complex_mode} live={live} task={task_text!r} ===")
 
         history: list[str] = []
         notes: list[str] = []
@@ -760,7 +786,7 @@ class FastOllamaPlanner:
         if complex_mode:
             if on_state:
                 on_state("thinking", "Planning steps…")
-            plan = await self._decompose_task(client=client, model=model, task_text=task_text)
+            plan = await self._decompose_task(client=client, model=model, task_text=task_text, language=language)
             self.last_plan = list(plan)
             _trace(f"plan={plan!r}")
             if plan and on_step:
@@ -820,6 +846,8 @@ class FastOllamaPlanner:
 
             def _build_ctx(ui_limit: int, include_turn: bool = False) -> str:
                 parts: list[str] = []
+                if language not in ("", "en"):
+                    parts.append(lang_hint)
                 if win_title:
                     parts.append(f"Window: {win_title[:90]}")
                 if open_wins:
