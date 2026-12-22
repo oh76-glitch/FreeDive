@@ -3,20 +3,22 @@
 Three speeds, one unified engine:
 - Simple tasks: 0.4-1.2s text-only UIA pass, zero planning overhead.
 - Complex multi-step tasks: ~0.5s text-only Task Decomposer creates an explicit numbered
-  checklist, then executes up to 16 turns across apps with working memory (`note`),
-  dynamic foreground window retargeting (`open` / `focus`), per-turn UIA-first -> 1-turn
-  Vision escalation (auto-returning to 0.8s UIA after visual steps), and 16x16 perceptual
-  frame-diff stuck detection with automatic self-correction.
+  checklist, then executes 1 verified action per turn (up to 16 turns) across apps with
+  working memory (`note`), active window retargeting after `open`/`focus`, per-turn
+  UIA-first -> 1-turn Vision escalation, and 16x16 perceptual screen-diff self-correction.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import io
 import json
 import re
 import time
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -30,6 +32,35 @@ from freefall.types import DisplayGeometry, Frame
 
 from .uia_bridge import focus_window_by_name, list_open_windows
 from .win_helpers import get_foreground_hwnd
+
+TRACE_PATH = Path.home() / ".freedive" / "trace.log"
+
+
+def _trace(msg: str) -> None:
+    try:
+        TRACE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%H:%M:%S")
+        with TRACE_PATH.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
+def _hwnd_title(hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetWindowTextW(hwnd, buf, 256)
+        return buf.value.strip()
+    except Exception:
+        return ""
+
+
+def _is_own_window(hwnd: int) -> bool:
+    t = _hwnd_title(hwnd).lower()
+    return t in ("freedive", "freefall", "tk")
+
 
 # --- Task Complexity Detector ---
 _SEQ_RE = re.compile(
@@ -57,12 +88,10 @@ def is_complex_task(task_text: str) -> bool:
         return False
     if _SEQ_RE.search(t) or _COMPLEX_KEYWORD_RE.search(t):
         return True
-    # Multiple comma/semicolon clauses with actions
     if ";" in t or ("," in t and len(t.split()) >= 7):
         verbs = set(m.group(0).lower() for m in _ACTION_VERB_RE.finditer(t))
         if len(verbs) >= 2:
             return True
-    # Two or more distinct action verbs joined by "and"
     if re.search(r"\band\b", t, re.I):
         verbs = set(m.group(0).lower() for m in _ACTION_VERB_RE.finditer(t))
         if len(verbs) >= 2:
@@ -70,37 +99,37 @@ def is_complex_task(task_text: str) -> bool:
     return False
 
 
-# --- Prompts (all constant prefixes -> 100% Ollama KV-cache hits!) ---
+# --- Prompts (constant prefixes -> 100% Ollama KV-cache hits!) ---
 
-DECOMPOSER_SYSTEM_PROMPT = """Break a complex Windows desktop task into a concise numbered plan of 2 to 6 concrete steps.
-Reply ONLY with numbered lines (1. ..., 2. ...). No markdown, no explanations.
-Keep each step short and actionable. Prefer direct actions: write "Open Notepad" or "Open https://youtube.com" directly (never "Press Win+S" or Start Menu search)."""
-
-UIA_SYSTEM_PROMPT = """Control a Windows PC using the live UI element list. Reply ONLY with 1-3 short command lines, no markdown or prose.
-Commands:
-press #N           (click element #N)
-type #N "text"     (type into element #N)
-type "text"        (type into currently focused field/editor)
-press KEY          (return, tab, escape, space, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+f4, backspace)
-open "AppOrURL"    (launch Windows app, folder, or https:// URL)
-focus "WindowName" (switch to an already-open window listed in Open Windows)
-scroll 500 500 0 360   (positive=down, negative=up)
-wait 1000          (wait milliseconds for page/app to load, max 4000)
-note "fact"        (save a fact/value to working memory for later steps)
-step_done          (mark the current Plan step complete and advance to the next step)
-say "short answer" (answer or report result to user)
-need_vision        (output ONLY this word if the target is visual and NOT listed in UI, e.g. video thumbnail, picture, color, canvas, or unlabelled icon)
-done "summary"     (ONLY when the entire task and all Plan steps are finished)
-
+DECOMPOSER_SYSTEM_PROMPT = """Break a Windows task into 2 to 5 short numbered steps (1. ..., 2. ...). No markdown or prose.
 Rules:
-- User speech may have transcription slips (e.g. "often"->"open", "auto dot"->"Settings"). Infer the real intent.
-- Follow the [CURRENT] step of the Plan if a Plan is provided; emit `step_done` once that step succeeds, and emit `done "..."` only when the whole task is complete.
-- If the user asks a question answered by Window/UI, reply with: say "..." then done "ok".
-- Never invent extra actions the user did not ask for.
-- If the visual target is not in UI, output ONLY: need_vision"""
+- Only include steps the user actually asked for (never add extra steps like closing apps unless asked).
+- Write "Open <app or https://url>" directly (never "Press Win+S" or Start Menu search)."""
 
-VISION_SYSTEM_PROMPT = """Control a Windows PC using the screenshot. Reply ONLY with 1-3 short command lines, no markdown or prose.
-Coordinates use a 0-1000 grid (0,0 top-left, 1000,1000 bottom-right).
+UIA_SYSTEM_PROMPT = """You control a Windows PC one verified step at a time using the live UI list.
+Reply ONLY with ONE command (or `type #N "text"` followed by `press return`), plus optional `step_done`. No markdown or prose.
+Commands:
+press #N           (click element #N ONLY if its exact quoted name in UI matches your target)
+type #N "text"     (type into field #N)
+type "text"        (type into the currently focused editor/field)
+press KEY          (return, tab, escape, space, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+f4, backspace)
+open "AppOrURL"    (launch a Windows app, folder, or https:// URL)
+focus "WindowName" (switch to an already-open window in Open windows)
+scroll 500 500 0 360   (positive=down, negative=up)
+wait 1000          (wait ms for loading)
+note "fact"        (save a fact to Memory)
+step_done          (mark [CURRENT] Plan step done)
+say "answer"       (answer a question)
+need_vision        (output ONLY this word if the target is NOT clearly listed in UI, e.g. video thumbnail, icon, image, canvas, or visual check)
+done "summary"     (ONLY when the entire Task is finished)
+
+Critical rules:
+- Output ONLY the SINGLE next action for the current screen — NEVER chain actions across apps (e.g. NEVER `open` and `type` in the same turn).
+- NEVER guess a random `#N` element. If the button/link/video you need is not in `UI:`, output ONLY: need_vision
+- If the user asks a question answered by Window/UI, reply with: say "..." then done "ok"."""
+
+VISION_SYSTEM_PROMPT = """You control a Windows PC one verified step at a time using the screenshot (0-1000 coordinate grid: 0,0 top-left, 1000,1000 bottom-right).
+Reply ONLY with ONE command (or `click X Y` / `type "text"` then `press return`), plus optional `step_done`. No markdown or prose.
 Commands:
 click X Y
 double X Y
@@ -108,20 +137,20 @@ rightclick X Y
 scroll X Y 0 DY    (DY=360 down, DY=-360 up)
 type "text"
 press KEY          (return, tab, escape, space, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+f4, backspace)
-press #N           (click numbered UI element #N when listed)
-type #N "text"     (type into numbered UI element #N)
+press #N           (click numbered UI element #N)
+type #N "text"     (type into #N)
 open "AppOrURL"    (open Windows app, folder, or https:// URL)
-focus "WindowName" (switch to an already-open window)
-wait 1000          (wait milliseconds for page/app to load)
-note "fact"        (save a fact/value to working memory for later steps)
-step_done          (mark the current Plan step complete)
-say "short answer" (answer a question about the screen)
-done "summary"     (ONLY when the entire task and all Plan steps are finished)
+focus "WindowName" (switch to an open window)
+wait 1000
+note "fact"
+step_done
+say "answer"
+done "summary"
 
-Rules:
-- If the user asks a question (what/who/where/describe/tell me/read), reply ONLY with: say "short factual answer" and done "ok". Do NOT click, open, or type.
-- Follow the [CURRENT] step of the Plan when present; emit `step_done` as each step finishes.
-- Click visible targets directly (videos, thumbnails, buttons, links) or use #N when listed."""
+Critical rules:
+- Output ONLY the SINGLE next action visible on THIS screenshot — wait for the next screenshot before acting in a new window/page.
+- If the user asks a question (what/who/where/describe/tell me/read), reply ONLY with: say "short factual answer" then done "ok". Do NOT click or type.
+- Click visible targets directly (videos, thumbnails, buttons, links) rather than searching."""
 
 _GUIDE_SYSTEM_PROMPT = """You guide a user on Windows without clicking. Reply ONLY with command lines on a 0-1000 grid:
 point X Y "label"
@@ -154,13 +183,11 @@ class FastScreenGrabber:
 
     @staticmethod
     def _pick_monitor(monitors: list[dict[str, int]], target_hwnd: int = 0) -> tuple[int, dict[str, int]]:
-        """Pick the monitor holding `target_hwnd` (or the mouse cursor), defaulting to primary."""
         if len(monitors) <= 2:
             return 1, monitors[1]
         tx = ty = None
         if target_hwnd:
             try:
-                import ctypes
                 from ctypes import wintypes
 
                 rect = wintypes.RECT()
@@ -174,7 +201,6 @@ class FastScreenGrabber:
                 pass
         if tx is None:
             try:
-                import ctypes
                 from ctypes import wintypes
 
                 pt = wintypes.POINT()
@@ -350,8 +376,26 @@ def _format_plan(plan: list[str], step_idx: int) -> str:
     return "\n".join(lines)
 
 
+async def _wait_for_opened_window(old_hwnd: int, hint: str, timeout_s: float = 2.0) -> int:
+    """Wait briefly for a newly opened app/URL to take foreground and return its HWND."""
+    deadline = time.monotonic() + timeout_s
+    # Clean URL hints like "https://youtube.com" -> "youtube"
+    clean_hint = re.sub(r"^https?://(?:www\.)?", "", hint.strip(), flags=re.I).split("/")[0].split(".")[0]
+    while time.monotonic() < deadline:
+        fg = get_foreground_hwnd()
+        if fg and fg != old_hwnd and not _is_own_window(fg):
+            return fg
+        if clean_hint:
+            ok, hwnd, _title = await asyncio.to_thread(focus_window_by_name, clean_hint)
+            if ok and hwnd and hwnd != old_hwnd and not _is_own_window(hwnd):
+                return hwnd
+        await asyncio.sleep(0.18)
+    fg = get_foreground_hwnd()
+    return fg if (fg and not _is_own_window(fg)) else old_hwnd
+
+
 class FastOllamaPlanner:
-    """Agentic 2-stage streaming Ollama planner with Plan-and-Execute, working memory, and self-correction."""
+    """Agentic 2-stage streaming Ollama planner with Plan-and-Execute, 1-action-per-turn discipline, and self-correction."""
 
     def __init__(self) -> None:
         self._client: httpx.AsyncClient | None = None
@@ -381,13 +425,13 @@ class FastOllamaPlanner:
         task_text: str,
         open_windows: list[tuple[int, str]],
     ) -> list[str]:
-        """Fast (~0.4-0.7s) text-only task decomposer returning 2-6 numbered steps."""
+        """Fast (~0.4-0.7s) text-only task decomposer returning 2-5 numbered steps."""
         win_str = ", ".join(t[:32] for _h, t in open_windows[:6]) if open_windows else "none"
         payload = {
             "model": model,
             "stream": False,
             "keep_alive": "30m",
-            "options": {"temperature": 0.0, "num_predict": 140},
+            "options": {"temperature": 0.0, "num_predict": 120},
             "messages": [
                 {"role": "system", "content": DECOMPOSER_SYSTEM_PROMPT},
                 {"role": "user", "content": f"Open windows: {win_str}\nTask: {task_text}"},
@@ -405,7 +449,7 @@ class FastOllamaPlanner:
                     s = m.group(1).strip().strip("`")
                     if s:
                         steps.append(s[:110])
-            return steps[:6] if len(steps) >= 2 else []
+            return steps[:5] if len(steps) >= 2 else []
         except Exception:
             return []
 
@@ -428,6 +472,7 @@ class FastOllamaPlanner:
         history: list[str],
         notes: list[str],
         live: bool,
+        cur_target_hwnd: int,
         on_step: Callable[[str, str, float], None] | None,
     ) -> dict[str, Any]:
         user_msg: dict[str, Any] = {"role": "user", "content": user_prompt}
@@ -440,7 +485,7 @@ class FastOllamaPlanner:
             "keep_alive": "30m",
             "options": {
                 "temperature": 0.0 if b64_img is None else 0.1,
-                "num_predict": 95 if b64_img is None else 120,
+                "num_predict": 65 if b64_img is None else 90,
             },
             "messages": [
                 {"role": "system", "content": sys_prompt},
@@ -449,10 +494,12 @@ class FastOllamaPlanner:
         }
 
         buf = ""
+        raw_lines: list[str] = []
         turn_cmds: list[str] = []
         saw_done = False
         saw_say_only = False
         acted = False
+        last_verb = ""
         need_vision = False
         step_done_count = 0
         retarget_hwnd = 0
@@ -462,8 +509,12 @@ class FastOllamaPlanner:
         ttft_s: float | None = None
 
         async def _handle_line(raw_line: str) -> bool:
-            """Process one model output line. Return True to stop streaming this turn."""
-            nonlocal need_vision, saw_done, saw_say_only, acted, step_done_count, retarget_hwnd, last_summary, blocked_reason
+            """Process one model output line with strict 1-action-per-turn safety. Return True to end turn."""
+            nonlocal need_vision, saw_done, saw_say_only, acted, last_verb
+            nonlocal step_done_count, retarget_hwnd, last_summary, blocked_reason
+            clean_raw = raw_line.strip()
+            if clean_raw:
+                raw_lines.append(clean_raw)
             if b64_img is None and _is_need_vision(raw_line):
                 need_vision = True
                 return True
@@ -474,7 +525,8 @@ class FastOllamaPlanner:
                 if kind == "step_done":
                     step_done_count += 1
                     history.append("step_done")
-                    return False
+                    # Once an action ran AND step_done arrived, stop turn to observe fresh screen!
+                    return acted
                 if kind == "note":
                     notes.append(str(val))
                     history.append(f'note "{val}"')
@@ -482,6 +534,8 @@ class FastOllamaPlanner:
                         on_step(f'Noted: "{str(val)[:34]}"', "done", 0.0)
                     return False
                 if kind == "focus":
+                    if acted:
+                        return True  # Never chain focus after another UI action without re-observing
                     t_f = time.perf_counter()
                     if live:
                         ok, new_hwnd, title = await asyncio.to_thread(focus_window_by_name, str(val))
@@ -491,13 +545,14 @@ class FastOllamaPlanner:
                         if new_hwnd:
                             retarget_hwnd = new_hwnd
                         acted = True
+                        last_verb = "focus"
                         turn_cmds.append(f'focus "{title}"')
                         history.append(f'focus "{title}" (ok)')
                         if on_step:
                             lbl = f'Switched to "{title[:30]}"' + ("" if live else " (dry-run)")
                             on_step(lbl, "done", time.perf_counter() - t_f)
-                    else:
-                        history.append(f'focus "{val}" (err: {title})')
+                        return True  # Stop turn immediately so next turn reads the focused window's UI!
+                    history.append(f'focus "{val}" (err: {title})')
                     return False
                 if kind == "wait":
                     ms = int(val)
@@ -506,7 +561,7 @@ class FastOllamaPlanner:
                     history.append(f"wait {ms}ms")
                     if on_step:
                         on_step(f"Waited {ms / 1000:.1f}s", "done", ms / 1000.0)
-                    return False
+                    return True
 
             cmd = _normalize_line(raw_line, frame.width, frame.height, table)
             if cmd is None:
@@ -515,6 +570,19 @@ class FastOllamaPlanner:
                 last_summary = str(cmd.args.get("summary") or cmd.args.get("text") or "Done")
                 saw_done = True
                 return True
+
+            # STRICT 1-ACTION-PER-TURN GUARD:
+            # Never blindly execute speculative follow-up commands (like `type` after `open` or a 2nd `click`)
+            # before observing the actual updated window/UI!
+            # The ONLY safe pair in one turn is `type`/`el_type` followed by `press return` (or `say` after anything).
+            if acted and cmd.verb != "say":
+                is_submit_enter = (
+                    last_verb in ("type", "el_type")
+                    and cmd.verb == "press"
+                    and cmd.args.get("keys") == ["return"]
+                )
+                if not is_submit_enter:
+                    return True
 
             v = await gate.check(cmd, frame)
             v = await gate.finalize(cmd, v)
@@ -525,18 +593,32 @@ class FastOllamaPlanner:
             res = await executor.execute(cmd, frame)
             turn_cmds.append(cmd.raw)
             history.append(f"{cmd.raw} ({'err: ' + res.error if res.error else 'ok'})")
-            if cmd.verb == "open" and not res.error and live:
-                # Follow the newly opened window on the next turn!
-                await asyncio.sleep(0.35)
-                fg = get_foreground_hwnd()
-                if fg:
-                    retarget_hwnd = fg
+
+            if cmd.verb == "open" and not res.error:
+                acted = True
+                last_verb = "open"
+                if live:
+                    target_str = str(cmd.args.get("text") or cmd.args.get("target") or "")
+                    new_fg = await _wait_for_opened_window(cur_target_hwnd, target_str, timeout_s=2.2)
+                    if new_fg:
+                        retarget_hwnd = new_fg
+                # Auto-advance step when an explicit "Open ..." step succeeded!
+                step_done_count += 1
+                return True  # Always re-observe newly opened app/URL before typing or clicking!
+
             if cmd.verb == "say":
                 saw_say_only = not acted
                 last_summary = str(cmd.args.get("text") or last_summary)
-            else:
-                acted = True
-                saw_say_only = False
+                return False
+
+            acted = True
+            last_verb = cmd.verb
+            saw_say_only = False
+
+            # After clicking/pressing/scrolling, stop turn unless we just typed (which may chain `press return`)
+            if cmd.verb not in ("type", "el_type"):
+                # Allow one more line ONLY to capture a trailing `step_done` or `done`
+                return False
             return False
 
         async with client.stream("POST", "/api/chat", json=payload) as resp:
@@ -571,19 +653,21 @@ class FastOllamaPlanner:
                             "prompt_eval_s": round((ev.get("prompt_eval_duration") or 0) / 1e9, 3),
                             "eval_s": round((ev.get("eval_duration") or 0) / 1e9, 3),
                         }
+                    stop_now = False
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
-                        should_stop = await _handle_line(line)
-                        if should_stop:
+                        if await _handle_line(line):
+                            stop_now = True
                             break
-                    if need_vision or saw_done or blocked_reason or ev.get("done"):
+                    if stop_now or need_vision or saw_done or blocked_reason or ev.get("done"):
                         break
             finally:
                 await lines_iter.aclose()
 
-        # Flush final unterminated line
+        # Flush final unterminated line if we didn't already stop the turn
         if not need_vision and not saw_done and not blocked_reason and buf.strip() and not killswitch.stopped:
-            await _handle_line(buf)
+            if not (acted and last_verb in ("open", "focus")):
+                await _handle_line(buf)
 
         if not self.last_metrics or self.last_metrics.get("turn") != turn or self.last_metrics.get("stage") != stage:
             self.last_metrics = {
@@ -592,6 +676,11 @@ class FastOllamaPlanner:
                 "ttft_s": ttft_s,
                 "turn_s": round(time.perf_counter() - t_turn, 3),
             }
+
+        _trace(
+            f"turn={turn} stage={stage} ttft={ttft_s}s raw={raw_lines!r} ran={turn_cmds!r} "
+            f"need_vision={need_vision} done={saw_done} retarget={retarget_hwnd}"
+        )
 
         return {
             "turn_cmds": turn_cmds,
@@ -628,6 +717,12 @@ class FastOllamaPlanner:
         vision_edge = min(max_edge, 512)
         live = bool(getattr(executor, "live", True))
 
+        # Never start targeted at FreeDive's own popover
+        if _is_own_window(target_hwnd):
+            target_hwnd = 0
+
+        _trace(f"=== START model={model} complex={complex_mode} live={live} task={task_text!r} ===")
+
         history: list[str] = []
         notes: list[str] = []
         plan: list[str] = []
@@ -641,7 +736,7 @@ class FastOllamaPlanner:
         self.last_metrics = {}
         self.last_plan = []
 
-        # --- Optional Fast Text-Only Decomposition (~0.5s) for Complex Multi-Step Tasks ---
+        # --- Fast Text-Only Decomposition (~0.5s) for Complex Multi-Step Tasks ---
         if complex_mode:
             if on_state:
                 on_state("thinking", "Planning steps…")
@@ -650,6 +745,7 @@ class FastOllamaPlanner:
                 client=client, model=model, task_text=task_text, open_windows=open_wins
             )
             self.last_plan = list(plan)
+            _trace(f"plan={plan!r}")
             if plan and on_step:
                 preview = " → ".join(s[:24] for s in plan[:4]) + ("…" if len(plan) > 4 else "")
                 on_step(f"Plan ({len(plan)} steps): {preview}", "done", 0.0)
@@ -673,7 +769,7 @@ class FastOllamaPlanner:
                 table, win_title, win_hwnd = el_res, "", 0
 
             # Follow the target window across monitors automatically!
-            if win_hwnd and win_hwnd != target_hwnd:
+            if win_hwnd and win_hwnd != target_hwnd and not _is_own_window(win_hwnd):
                 target_hwnd = win_hwnd
                 executor.target_hwnd = target_hwnd
                 frame2, jpeg2, disp2, sig2 = await asyncio.to_thread(
@@ -687,7 +783,7 @@ class FastOllamaPlanner:
 
             # --- Visual Change Verification & Repeat/Stuck Self-Correction ---
             use_vision_this_turn = guide
-            repeated_same = bool(turn_cmds_prev := last_turn_cmds) and history.count(f"{turn_cmds_prev[0]} (ok)") >= 2
+            repeated_same = bool(last_turn_cmds) and history.count(f"{last_turn_cmds[0]} (ok)") >= 2
             if turn > 1 and prev_sig is not None and live:
                 diff = _sig_diff(prev_sig, cur_sig)
                 same_window = (win_title == prev_win_title)
@@ -718,7 +814,6 @@ class FastOllamaPlanner:
             else:
                 stuck_hint = ""
 
-            # Build compact shared context (Open windows + Plan + Memory + History + Stuck Hint)
             open_wins = await asyncio.to_thread(list_open_windows, 6) if complex_mode else []
 
             def _build_ctx(ui_limit: int, include_turn: bool = False) -> str:
@@ -739,7 +834,7 @@ class FastOllamaPlanner:
                 if stuck_hint:
                     parts.append(stuck_hint)
                 if include_turn:
-                    parts.append(f"Turn {turn}/{turn_limit}. Output commands only.")
+                    parts.append(f"Turn {turn}/{turn_limit}. Output ONE next command only.")
                 return "\n".join(parts)
 
             outcome: dict[str, Any] | None = None
@@ -763,6 +858,7 @@ class FastOllamaPlanner:
                     history=history,
                     notes=notes,
                     live=live,
+                    cur_target_hwnd=target_hwnd,
                     on_step=on_step,
                 )
                 if outcome.get("stopped"):
@@ -773,7 +869,7 @@ class FastOllamaPlanner:
                     return "stopped", f"Blocked: {outcome['blocked_reason']}"
 
                 if outcome.get("need_vision"):
-                    # 1-turn vision escalation ONLY — next turn automatically returns to fast 0.8s UIA!
+                    # 1-turn vision escalation ONLY — next turn returns to fast 0.8s UIA!
                     outcome = None
 
             # --- STAGE 2: Fast Streaming Vision Pass (~4.5s on 512px JPEG) ---
@@ -797,6 +893,7 @@ class FastOllamaPlanner:
                     history=history,
                     notes=notes,
                     live=live,
+                    cur_target_hwnd=target_hwnd,
                     on_step=on_step,
                 )
                 if outcome.get("stopped"):
@@ -806,19 +903,18 @@ class FastOllamaPlanner:
                 if outcome.get("blocked_reason"):
                     return "stopped", f"Blocked: {outcome['blocked_reason']}"
 
-            # Advance Plan step index when the model emitted `step_done`
+            # Advance Plan step index when `step_done` fired
             if plan and outcome.get("step_done_count", 0) > 0:
                 step_idx = min(len(plan) - 1, step_idx + int(outcome["step_done_count"]))
 
-            # Dynamically follow newly opened/focused windows across apps!
+            # Dynamically follow newly opened/focused windows across apps (ignoring FreeDive itself!)
             retarget = int(outcome.get("retarget_hwnd") or 0)
-            if retarget:
+            if retarget and not _is_own_window(retarget):
                 target_hwnd = retarget
                 executor.target_hwnd = target_hwnd
             elif outcome.get("acted") and live:
                 fg = get_foreground_hwnd()
-                if fg and fg != target_hwnd:
-                    # Check it's not FreeDive's own popover (handled by uia_bridge filtering)
+                if fg and fg != target_hwnd and not _is_own_window(fg):
                     target_hwnd = fg
                     executor.target_hwnd = target_hwnd
 
@@ -829,26 +925,23 @@ class FastOllamaPlanner:
             prev_sig = cur_sig
             prev_win_title = win_title
 
-            # Premature-done guard for complex multi-step plans:
-            # If the model emitted `done` on Turn 1 while remaining steps haven't run yet and it DID act,
-            # advance the plan and let it verify/continue on Turn 2!
             saw_done = bool(outcome.get("saw_done"))
             if saw_done and plan and step_idx < len(plan) - 1 and outcome.get("acted"):
                 step_idx += 1
                 saw_done = False
 
             if saw_done or guide or outcome.get("saw_say_only"):
+                _trace(f"=== END done summary={last_summary!r} ===")
                 return "done", last_summary or "Done"
 
             if not turn_cmds and not outcome.get("step_done_count"):
                 if not use_vision_this_turn:
-                    # Retry once with Vision if text-only UIA produced no command
                     stuck_count += 1
                     stuck_hint = "HINT: No command ran. Inspect the screenshot and take the next concrete action."
                 else:
                     return "done", last_summary or "Done"
 
-            # Fast 350ms settle pause (100ms in dry-run) before next turn
             await asyncio.sleep(0.35 if live else 0.10)
 
+        _trace(f"=== END turn_limit summary={last_summary!r} ===")
         return "done", last_summary or "Completed"

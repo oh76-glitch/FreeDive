@@ -258,9 +258,11 @@ class WindowsDesktopExecutor(Executor):
                 res.error = err
             return res
 
-        # Background mode: Freefall uses its OWN coral cursor (UI Automation + PostMessage)
-        # and NEVER touches or moves the user's physical Windows mouse!
-        if self.background and self.live and v in ("move", "click", "double", "scroll", "type"):
+        # Background mode: FreeDive uses its OWN coral cursor (UI Automation + atomic click)
+        # and NEVER moves the user's physical Windows mouse!
+        # Note: `type` intentionally falls through to `super().execute()` (SendInput Unicode keystrokes),
+        # which works reliably in Win11 Notepad, Chrome, VS Code, Electron, and Save dialogs without moving the mouse!
+        if self.background and self.live and v in ("move", "click", "double", "scroll"):
             res = ExecResult(cmd, posted_t=self.clock.now())
             if v in ("move", "click", "double", "scroll") and "x" in a and "y" in a:
                 sx, sy = self._map_xy(a["x"], a["y"], frame)
@@ -293,11 +295,7 @@ class WindowsDesktopExecutor(Executor):
                     else:
                         res.error = how
                     return res
-            if v == "type" and self.target_hwnd:
-                ok = await asyncio.to_thread(bg_type_hwnd, self.target_hwnd, str(a.get("text", "")), False)
-                res.injected = ok
-                self.on_step(_friendly_step(cmd), "done" if ok else "error", time.perf_counter() - t0)
-                return res
+            # (`type` falls through to SendInput below so Win11/Chromium/Electron apps always receive text)
 
         # Drive / Dry-run mode: glide the companion orb + real cursor toward target with a visible trail!
         if v in ("move", "click", "double", "scroll") and "x" in a and "y" in a:
