@@ -18,6 +18,7 @@ import ctypes
 import io
 import json
 import re
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
@@ -34,9 +35,51 @@ from freefall.elements import ElementTable
 from freefall.safety import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 
+from .app_finder import APP_FINDER
 from .config_store import LANGUAGE_NAMES
 from .uia_bridge import bg_scroll_point, focus_window_by_name, list_open_windows, snapshot_elements
 from .win_helpers import get_foreground_hwnd, open_target
+
+_DANGEROUS_PS_RE = re.compile(
+    r"\b(?:rm\s+-rf|remove-item\b.*-recurse|format-|clear-disk|stop-computer|restart-computer|"
+    r"shutdown\b|reg\s+delete|invoke-expression|\biex\b|downloadstring|net\s+user|bcdedit|"
+    r"diskpart|cipher\s+/w|del\s+/[sqf])\b",
+    re.I,
+)
+_RETRY_COMPLAINT_RE = re.compile(
+    r"\b(?:didn'?t\s+(?:do|work|skip|open|click)|did\s+not\s+(?:do|work|skip|open|click)|"
+    r"try\s+again|still\s+didn'?t|nothing\s+happened|wrong\s+one)\b",
+    re.I,
+)
+
+
+def _run_safe_powershell(cmd: str) -> tuple[bool, str]:
+    """Run a bounded, safety-checked PowerShell command for Skydive-style OS discovery & automation."""
+    clean = (cmd or "").strip()
+    if not clean:
+        return False, "empty command"
+    if _DANGEROUS_PS_RE.search(clean):
+        return False, "blocked potentially destructive command"
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", clean],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=10,
+        )
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        combined = out if out else err
+        if len(combined) > 700:
+            combined = combined[:700] + "…"
+        return proc.returncode == 0, combined or "(no output)"
+    except subprocess.TimeoutExpired:
+        return False, "command timed out (10s limit)"
+    except Exception as exc:
+        return False, str(exc)
 
 TRACE_PATH = Path.home() / ".freedive" / "trace.log"
 
@@ -133,32 +176,38 @@ Rules:
 - Only include steps the user actually asked for (never add closing apps or Task Manager unless asked).
 - Use direct actions like "Open https://youtube.com" or "Open Notepad" (never "Press Win+S")."""
 
-UIA_SYSTEM_PROMPT = """You are FreeDive, a smart, fast Windows assistant that understands natural human speech (including casual phrasing, slang, or small voice-recognition slips like "gogill"->"google", "and you open"->"open").
-Always start with ONE very short `think:` line (max 14 words) reasoning about what the user actually wants and the best next step, then output ONE command (or `type #N "text"` + `press return`). No markdown.
+UIA_SYSTEM_PROMPT = """You are FreeDive, a Skydive-class Windows AI assistant powered by autonomous OS tools and UI Automation.
+Always start with ONE concise `think:` line (max 12 words), then emit 1 command (or a short same-window keyboard sequence like `press f`, `press k`, `repeat 12 press l`). No markdown.
 
 Commands:
-think: short reason (always 1 line first)
-press #N           (click element #N ONLY if its exact quoted name in UI matches your target — NO trailing text after #N!)
-type #N "text"     (type into field #N; search/address fields auto-press Enter)
-type "text"        (type into currently focused editor/field)
-press KEY          (return, tab, escape, space, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+left, alt+right, f5, alt+f4, backspace)
-open "AppOrURL"    (launch Windows app, folder, or https:// URL directly)
-youtube_search "q" (jump directly to YouTube search results in 1 step!)
-web_search "q"     (jump directly to Google search results in 1 step!)
-scroll_find "text" (scroll down until a button/link/video matching "text" appears)
-focus "WindowName" (switch to an open window)
-scroll 500 500 0 360   (positive=down, negative=up)
-wait 1000          (wait ms for loading)
-note "fact"        (save a fact to Memory)
-say "reply"        (talk/answer naturally to the user)
-need_vision        (output this when the target is visual and NOT listed in UI, e.g. video thumbnail, picture, icon, or visual question)
-done "brief feedback"  (emit IMMEDIATELY once finished, with a natural 3-10 word summary of what you did!)
+think: short reasoning (max 12 words)
+press #N              (click element #N ONLY if its exact quoted name in UI matches — NO extra words after #N)
+type #N "text"        (type into text field #N; search/address bars auto-press Enter)
+type "text"           (type into currently focused editor/field)
+press KEY             (return, tab, escape, space, k, f, m, c, l, j, left, right, up, down, win+up, win+down, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+left, alt+right, f5, alt+f4)
+repeat N press KEY    (repeat key N times, max 25 — e.g. `repeat 12 press l` skips +2 minutes on YouTube!)
+open "AppFileOrURL"   (autonomously finds & launches ANY installed Windows app, file, folder, or https:// URL!)
+youtube_search "q"    (jump directly to YouTube search results in 1 step)
+web_search "q"        (jump directly to Google search results in 1 step)
+scroll_find "text"    (scroll down until "text" appears)
+focus "WindowName"    (switch to an open window)
+run_ps "command"      (run a safe PowerShell command to find files/paths, inspect system, create files/folders, control volume; output is returned next turn!)
+scroll 500 500 0 360  (positive=down, negative=up)
+wait 1000             (wait ms)
+note "fact"           (save fact to Memory)
+say "reply"           (speak/answer user naturally)
+need_vision           (use when you must SEE the screen: video thumbnails, images, icons, visual layout)
+done "brief feedback" (emit ONLY after you actually completed the goal — NEVER claim done if a previous attempt FAILED!)
+
+Key Windows & YouTube shortcuts you know:
+- YouTube/video: `f` = fullscreen, `k` = play/pause, `l` = +10s (`repeat 12 press l` = +2 min!), `j` = -10s, `m` = mute, `c` = captions.
+- Windows: `win+up` = maximize window, `alt+f4` = close window, `ctrl+l` = browser URL bar.
 
 Rules:
-- If the user is chatting, greeting you, checking the mic ("can you hear me?", "hello", "thanks"), giving feedback/complaining ("still can't see it", "that didn't work", "wrong one"), or asking a question: DO NOT click or type random items from UI! Reply helpfully with `say "..."` then `done "answered"`.
-- NEVER repeat anything listed in "Already completed". Move to the NEXT unfinished step, or emit `done "..."` if done!
-- NEVER guess a random `#N` element or type random app names that the user did not ask for. If the target isn't in UI:, output `need_vision`.
-- For searching YouTube or Google, prefer `youtube_search "query"` or `web_search "query"` directly (10x faster than clicking search bars!)."""
+- If the user says you didn't do something or a previous step FAILED, DO NOT claim "already done" — actually perform the action now!
+- If the user is chatting, greeting you, checking the mic, or asking a question: reply naturally with `say "..."` then `done "answered"`.
+- NEVER repeat anything listed in "Already completed". Move to the next unfinished step or emit `done "..."`.
+- NEVER guess a random `#N`. If a button/video isn't clearly in UI:, output `need_vision`."""
 
 VISION_SYSTEM_PROMPT = """You are FreeDive, a smart Windows assistant using the screenshot (0-1000 grid: 0,0 top-left, 1000,1000 bottom-right).
 Start with ONE short `think:` line (max 14 words), then output ONE command (or `type "text"` + `press return`). No markdown.
@@ -345,6 +394,13 @@ def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
     m_sf = re.match(r'^scroll_find\s+["\'](.+)["\']$', line, re.I)
     if m_sf:
         return ("scroll_find", m_sf.group(1).strip()[:80])
+    m_rep = re.match(r"^repeat\s+(\d{1,2})\s+(.+)$", line, re.I)
+    if m_rep:
+        cnt = max(1, min(25, int(m_rep.group(1))))
+        return ("repeat", (cnt, m_rep.group(2).strip()))
+    m_ps = re.match(r'^run_ps\s+["\'](.+)["\']$', line, re.I)
+    if m_ps:
+        return ("run_ps", m_ps.group(1).strip()[:300])
     m_wait = re.match(r"^(?:wait|sleep)\s+(\d+)(?:\s*ms)?$", line, re.I)
     if m_wait:
         ms = max(100, min(4000, int(m_wait.group(1))))
@@ -591,7 +647,7 @@ class FastOllamaPlanner:
             "keep_alive": "60m",
             "options": {
                 "temperature": 0.0 if b64_img is None else 0.1,
-                "num_predict": 85 if b64_img is None else 105,
+                "num_predict": 140 if b64_img is None else 140,
             },
             "messages": [
                 {"role": "system", "content": sys_prompt},
@@ -735,6 +791,57 @@ class FastOllamaPlanner:
                         return True
                     history.append(f'Turn {turn}: focus "{val}" (err: {title})')
                     return False
+                if kind == "repeat":
+                    cnt, inner_raw = val
+                    inner_cmd = _normalize_line(inner_raw, frame.width, frame.height, table)
+                    if inner_cmd is None or inner_cmd.verb not in ("press", "scroll"):
+                        return False
+                    rkey = f"repeat:{cnt}:{inner_cmd.raw.lower()}"
+                    if rkey in last_turn_keys:
+                        duplicate_blocked.append(f"repeat {cnt} {inner_cmd.raw}")
+                        return False
+                    t_r = time.perf_counter()
+                    v = await gate.check(inner_cmd, frame)
+                    v = await gate.finalize(inner_cmd, v)
+                    if v.action == "deny":
+                        blocked_reason = v.reason
+                        return True
+                    for _i in range(cnt):
+                        if killswitch.stopped:
+                            return True
+                        await executor.execute(inner_cmd, frame)
+                        await asyncio.sleep(0.025 if live else 0.0)
+                    acted = True
+                    last_verb = "press"
+                    turn_keys.add(rkey)
+                    turn_cmds.append(f"repeat {cnt} {inner_cmd.raw}")
+                    history.append(f"Turn {turn}: repeat {cnt} {inner_cmd.raw} (ok)")
+                    if on_step:
+                        on_step(f"Repeated {inner_cmd.raw} ×{cnt}", "done", time.perf_counter() - t_r)
+                    return False
+                if kind == "run_ps":
+                    if acted:
+                        return True
+                    ps_cmd = str(val)
+                    pkey = f"run_ps:{ps_cmd.lower()}"
+                    if pkey in seen_task_keys:
+                        duplicate_blocked.append(f'run_ps "{ps_cmd[:40]}"')
+                        return False
+                    t_p = time.perf_counter()
+                    if live:
+                        ok_ps, ps_out = await asyncio.to_thread(_run_safe_powershell, ps_cmd)
+                    else:
+                        ok_ps, ps_out = True, "(dry-run skipped PowerShell)"
+                    seen_task_keys.add(pkey)
+                    turn_keys.add(pkey)
+                    acted = True
+                    last_verb = "run_ps"
+                    turn_cmds.append(f'run_ps "{ps_cmd[:40]}"')
+                    notes.append(f"PS({ps_cmd[:30]}): {ps_out[:240]}")
+                    history.append(f'Turn {turn}: run_ps ({("ok" if ok_ps else "err")}: {ps_out[:90]})')
+                    if on_step:
+                        on_step(f"Ran system tool ({'ok' if ok_ps else 'blocked'})", "done" if ok_ps else "error", time.perf_counter() - t_p)
+                    return True
                 if kind == "wait":
                     ms = int(val)
                     await asyncio.sleep(ms / 1000.0 if live else min(0.12, ms / 1000.0))
@@ -770,14 +877,19 @@ class FastOllamaPlanner:
                 duplicate_blocked.append(cmd.raw)
                 return False
 
-            # STRICT 1-ACTION-PER-TURN GUARD (allow chaining `press return` right after `type`/`el_type`, or `say`)
+            # Allow safe same-window keyboard sequences (`press f`, `press k`, `repeat 12 press l`) or `type`+`return` in 1 turn!
             if acted and cmd.verb != "say":
                 is_submit_enter = (
                     last_verb in ("type", "el_type")
                     and cmd.verb == "press"
                     and cmd.args.get("keys") == ["return"]
                 )
-                if not is_submit_enter:
+                is_safe_key_chain = (
+                    last_verb == "press"
+                    and cmd.verb == "press"
+                    and len(turn_cmds) < 4
+                )
+                if not (is_submit_enter or is_safe_key_chain):
                     return True
 
             v = await gate.check(cmd, frame)
@@ -985,7 +1097,7 @@ class FastOllamaPlanner:
                         table, win_title, win_hwnd = el_res
 
             # --- Visual Change Verification (in live mode) ---
-            use_vision_this_turn = guide
+            use_vision_this_turn = guide or (turn == 1 and bool(_RETRY_COMPLAINT_RE.search(task_text)))
             if turn > 1 and prev_sig is not None and live and last_turn_keys:
                 diff = _sig_diff(prev_sig, cur_sig)
                 same_window = (win_title == prev_win_title)
@@ -995,11 +1107,11 @@ class FastOllamaPlanner:
                         use_vision_this_turn = True
                         stuck_hint = (
                             "HINT: Your previous action had NO visible effect on screen. "
-                            "Inspect the screenshot and try a DIFFERENT button/coordinate/shortcut, or emit `done \"ok\"` if complete."
+                            "Inspect the screenshot and try a DIFFERENT button/coordinate/shortcut (e.g. YouTube f/k/l, win+up), or tell the user honestly what blocked you."
                         )
                     else:
                         _trace("=== END stuck_stop ===")
-                        return "done", last_summary or "Done"
+                        return "incomplete", "I tried twice but the screen didn't respond — tell me what to adjust."
                 else:
                     stuck_count = 0
 
@@ -1138,14 +1250,14 @@ class FastOllamaPlanner:
                 dup_block_streak += 1
                 if dup_block_streak >= 2:
                     _trace(f"=== END dup_block_stop blocked={dup_blocked!r} ===")
-                    return "done", last_summary or "Done"
+                    return ("done", last_summary) if last_summary else ("incomplete", "I got stuck repeating the same step — please try rephrasing.")
                 stuck_hint = (
                     f"BLOCKED DUPLICATE: `{dup_blocked[0]}` was ALREADY executed earlier! "
-                    "Do NOT emit it again — emit ONLY the NEXT unfinished command, or `done \"ok\"` if finished."
+                    "Do NOT emit it again — emit ONLY the NEXT unfinished command, or `done \"summary\"` if finished."
                 )
             elif not turn_cmds:
                 _trace("=== END no_cmd ===")
-                return "done", last_summary or "Done"
+                return ("done", last_summary) if last_summary else ("incomplete", "I couldn't figure out the next click on this screen.")
             else:
                 dup_block_streak = 0
                 stuck_hint = ""

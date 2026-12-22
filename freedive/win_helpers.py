@@ -157,30 +157,7 @@ _KNOWN_FOLDERS = {
     "home": lambda: Path.home(),
 }
 
-_KNOWN_APPS = {
-    "notepad": "notepad.exe",
-    "calculator": "calc.exe",
-    "calc": "calc.exe",
-    "paint": "mspaint.exe",
-    "explorer": "explorer.exe",
-    "file explorer": "explorer.exe",
-    "files": "explorer.exe",
-    "cmd": "cmd.exe",
-    "command prompt": "cmd.exe",
-    "powershell": "powershell.exe",
-    "terminal": "wt.exe",
-    "windows terminal": "wt.exe",
-    "task manager": "taskmgr.exe",
-    "settings": "ms-settings:",
-    "snipping tool": "ms-screenclip:",
-    "clock": "ms-clock:",
-    "calendar": "outlookcal:",
-    "store": "ms-windows-store:",
-    "microsoft store": "ms-windows-store:",
-    "edge": "msedge",
-    "microsoft edge": "msedge",
-    "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    "google chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+_KNOWN_WEBSITES: dict[str, str] = {
     "youtube": "https://www.youtube.com",
     "google": "https://www.google.com",
     "gmail": "https://mail.google.com",
@@ -193,113 +170,7 @@ _KNOWN_APPS = {
     "reddit": "https://www.reddit.com",
     "twitter": "https://x.com",
     "x": "https://x.com",
-    "whatsapp": "whatsapp:",
-    "firefox": "firefox",
-    "brave": "brave",
-    "vscode": "code",
-    "vs code": "code",
-    "visual studio code": "code",
-    "spotify": "spotify:",
-    "discord": "discord:",
-    "steam": "steam://open/main",
-    "epic games": "com.epicgames.launcher://",
-    "epic games launcher": "com.epicgames.launcher://",
-    "word": "Word",
-    "microsoft word": "Word",
-    "ms word": "Word",
-    "excel": "Excel",
-    "microsoft excel": "Excel",
-    "ms excel": "Excel",
-    "powerpoint": "PowerPoint",
-    "microsoft powerpoint": "PowerPoint",
-    "ms powerpoint": "PowerPoint",
-    "outlook": "Outlook",
-    "microsoft outlook": "Outlook",
-    "teams": "Microsoft Teams",
-    "microsoft teams": "Microsoft Teams",
 }
-
-_START_APPS_CACHE: list[tuple[str, str]] | None = None
-_VENDOR_PREFIXES = ("microsoft ", "ms ", "google ", "adobe ", "the ")
-
-
-def _get_start_apps() -> list[tuple[str, str]]:
-    """Cache Windows Get-StartApps [(name, app_id), ...] once for universal UWP + Win32 + Office launching."""
-    global _START_APPS_CACHE
-    if _START_APPS_CACHE is not None:
-        return _START_APPS_CACHE
-    try:
-        proc = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "Get-StartApps | ForEach-Object { \"$($_.Name)`t$($_.AppID)\" }",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=6,
-        )
-        items: list[tuple[str, str]] = []
-        for ln in (proc.stdout or "").splitlines():
-            if "\t" in ln:
-                nm, aid = ln.split("\t", 1)
-                nm, aid = nm.strip(), aid.strip()
-                if nm and aid:
-                    items.append((nm, aid))
-        _START_APPS_CACHE = items
-    except Exception:
-        _START_APPS_CACHE = []
-    return _START_APPS_CACHE
-
-
-def _app_match_score(query: str, candidate: str) -> float:
-    q = re.sub(r"\s+", " ", query.lower().strip())
-    c = re.sub(r"\s+", " ", candidate.lower().strip())
-    if not q or not c:
-        return 0.0
-    if q == c:
-        return 1.0
-    # Strip vendor prefix ("microsoft word" -> "word", "google chrome" -> "chrome")
-    q_stripped = q
-    for pref in _VENDOR_PREFIXES:
-        if q_stripped.startswith(pref):
-            q_stripped = q_stripped[len(pref):].strip()
-    c_stripped = c
-    for pref in _VENDOR_PREFIXES:
-        if c_stripped.startswith(pref):
-            c_stripped = c_stripped[len(pref):].strip()
-    if q_stripped == c or q_stripped == c_stripped:
-        return 0.96
-    qc = re.sub(r"[\s\-_]+", "", q_stripped)
-    cc = re.sub(r"[\s\-_]+", "", c_stripped)
-    if qc and qc == cc:
-        return 0.94
-    q_words = [w for w in re.findall(r"[a-z0-9]+", q_stripped) if len(w) > 1]
-    c_words = [w for w in re.findall(r"[a-z0-9]+", c_stripped) if len(w) > 1]
-    if q_words and c_words:
-        if all(w in c_words for w in q_words):
-            return 0.88 - 0.03 * max(0, len(c_words) - len(q_words))
-        if all(w in q_words for w in c_words) and len(c_words) >= 1:
-            return 0.84
-    if len(qc) >= 4 and qc in cc:
-        return 0.78
-    return 0.0
-
-
-def _find_start_app_id(name: str) -> tuple[str, str] | None:
-    """Find best matching (display_name, AppID) from Windows Start Apps (Office, Store, Win32, Games)."""
-    best: tuple[float, str, str] | None = None
-    for disp_name, app_id in _get_start_apps():
-        sc = _app_match_score(name, disp_name)
-        if sc >= 0.78 and (best is None or sc > best[0]):
-            best = (sc, disp_name, app_id)
-    return (best[1], best[2]) if best else None
 
 _DOMAIN_RE = re.compile(
     r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
@@ -308,46 +179,31 @@ _DOMAIN_RE = re.compile(
 )
 
 
-def _find_start_menu_shortcut(name: str) -> str | None:
-    roots = [
-        Path(os.environ.get("ProgramData", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs",
-        Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
-        Path.home() / "Desktop",
-        Path(r"C:\Users\Public\Desktop"),
-    ]
-    best: tuple[float, str] | None = None
-    for root in roots:
-        if not root.is_dir():
-            continue
-        is_desk = "desktop" in str(root).lower()
-        pattern = "*.lnk" if is_desk else str(Path("**") / "*.lnk")
-        for lnk in glob.glob(str(root / pattern), recursive=not is_desk):
-            stem = Path(lnk).stem
-            sc = _app_match_score(name, stem)
-            if sc >= 0.78 and (best is None or sc > best[0]):
-                best = (sc, lnk)
-    return best[1] if best else None
-
-
 def find_installed_app(name: str) -> bool:
-    """Fast check whether `name` resolves to a known app, Start Menu/Desktop shortcut, or Windows Start App."""
+    """Dynamically check if `name` matches any website, Windows app, EXE, shortcut, or user file."""
+    from .app_finder import APP_FINDER
+
     low = (name or "").strip().lower()
     if not low:
         return False
-    if low in _KNOWN_APPS:
+    if low in _KNOWN_WEBSITES or low in _KNOWN_FOLDERS:
         return True
-    if _find_start_menu_shortcut(name) is not None:
+    if APP_FINDER.find_app(name) is not None:
         return True
-    if _find_start_app_id(name) is not None:
+    if shutil.which(name) or shutil.which(name + ".exe"):
+        return True
+    if APP_FINDER.find_user_file(name) is not None:
         return True
     return False
 
 
 def open_target(raw: str) -> tuple[bool, str, str]:
-    """Open an app, folder, or web/mail URL on Windows.
+    """Autonomously open ANY app, website, folder, or user file on Windows (zero hardcoded app paths!).
 
     Returns (ok, kind_or_error, opened_label).
     """
+    from .app_finder import APP_FINDER
+
     target = (raw or "").strip().rstrip(".")
     if not target:
         return False, "empty target", ""
@@ -372,7 +228,16 @@ def open_target(raw: str) -> tuple[bool, str, str]:
         except Exception as exc:
             return False, f"could not open {url}: {exc}", url
 
-    # 3. Known folders ("Downloads", "the Downloads folder", etc.)
+    # 3. Well-known web destinations ("YouTube", "Gmail", "GitHub")
+    if low in _KNOWN_WEBSITES:
+        url = _KNOWN_WEBSITES[low]
+        try:
+            os.startfile(url)
+            return True, "url", target
+        except Exception as exc:
+            return False, f"could not open {url}: {exc}", target
+
+    # 4. Known user folders ("Downloads", "the Desktop folder", etc.)
     cleaned_folder = re.sub(r"^(?:the\s+)?(.+?)(?:\s+folder)?$", r"\1", low).strip()
     if cleaned_folder in _KNOWN_FOLDERS:
         folder = _KNOWN_FOLDERS[cleaned_folder]()
@@ -380,60 +245,13 @@ def open_target(raw: str) -> tuple[bool, str, str]:
             os.startfile(str(folder))
             return True, "folder", str(folder)
 
-    # 4. Existing file/folder path
+    # 5. Existing explicit file/folder path
     if (":" in target or "\\" in target) and Path(target).exists():
         os.startfile(target)
-        return True, "folder" if Path(target).is_dir() else "app", target
+        return True, "folder" if Path(target).is_dir() else "app", Path(target).name or target
 
-    # 5. Known Windows apps / URI schemes (if mapped to an app name like "Word", resolve via Start Menu / StartApps)
-    lookup_name = target
-    if low in _KNOWN_APPS:
-        cmd = _KNOWN_APPS[low]
-        if ":" in cmd or "\\" in cmd or cmd.lower().endswith(".exe"):
-            try:
-                os.startfile(cmd)
-                return True, "app", target
-            except Exception:
-                exe = shutil.which(cmd)
-                if exe:
-                    subprocess.Popen([exe], creationflags=subprocess.DETACHED_PROCESS)
-                    return True, "app", target
-        else:
-            lookup_name = cmd
-
-    # 6. Start Menu & Desktop shortcut match (handles "Microsoft Word" -> Word.lnk, "Anti Gravity" -> Antigravity.lnk)
-    lnk = _find_start_menu_shortcut(lookup_name) or (
-        _find_start_menu_shortcut(target) if lookup_name != target else None
-    )
-    if lnk:
-        try:
-            os.startfile(lnk)
-            return True, "app", Path(lnk).stem
-        except Exception as exc:
-            return False, f"could not open {Path(lnk).stem}: {exc}", target
-
-    # 7. Universal Windows Start Apps (Get-StartApps -> shell:AppsFolder\AppID — handles ALL Office/UWP/Store/Win32 apps!)
-    app_hit = _find_start_app_id(lookup_name) or (
-        _find_start_app_id(target) if lookup_name != target else None
-    )
-    if app_hit:
-        disp_name, app_id = app_hit
-        try:
-            os.startfile(f"shell:AppsFolder\\{app_id}")
-            return True, "app", disp_name
-        except Exception as exc:
-            return False, f"could not launch {disp_name}: {exc}", disp_name
-
-    # 8. Executable on PATH
-    exe = shutil.which(lookup_name) or shutil.which(lookup_name + ".exe") or shutil.which(target) or shutil.which(target + ".exe")
-    if exe:
-        try:
-            subprocess.Popen([exe], creationflags=subprocess.DETACHED_PROCESS)
-            return True, "app", target
-        except Exception as exc:
-            return False, f"could not launch {target}: {exc}", target
-
-    return False, f"could not find app or folder '{target}' on Windows", target
+    # 6. Autonomous Windows Discovery (Start Menu, Get-StartApps, Registry App Paths, Program Files, PATH, User files)
+    return APP_FINDER.launch(target)
 
 
 def copy_to_clipboard(text: str) -> tuple[bool, str]:
@@ -815,7 +633,7 @@ class ContinuousVoiceMonitor:
                     except Exception:
                         pass
 
-                thresh = max(0.022, min(0.09, noise_floor * 2.8))
+                thresh = max(0.032, min(0.11, noise_floor * 3.2))
                 if not in_speech:
                     # Slowly track ambient room noise floor when quiet
                     noise_floor = noise_floor * 0.96 + min(rms, 0.04) * 0.04

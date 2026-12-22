@@ -10,9 +10,9 @@ from pathlib import Path
 SETTINGS_PATH = Path.home() / ".freedive" / "settings.json"
 
 PROVIDER_PRESETS = [
-    ("Local Ollama — Qwen3-VL 2B Instruct (Fastest Local, GPU)", "ollama:qwen3-vl:2b-instruct"),
+    ("Local Ollama — Qwen3-VL 8B Instruct (Smartest Local, GPU — Recommended)", "ollama:qwen3-vl:8b-instruct"),
     ("Local Ollama — Qwen3-VL 4B Instruct (Balanced Local, GPU)", "ollama:qwen3-vl:4b-instruct"),
-    ("Local Ollama — Qwen3-VL 8B Instruct (Smartest Local, Slower)", "ollama:qwen3-vl:8b-instruct"),
+    ("Local Ollama — Qwen3-VL 2B Instruct (Fastest Local, GPU)", "ollama:qwen3-vl:2b-instruct"),
     ("Google Gemini — 3.1 Flash Lite (Fastest ~1s, Free Key)", "gemini:gemini-3.1-flash-lite"),
     ("OpenRouter — Claude Haiku 5.5 (Fast ~1.5s)", "openrouter:anthropic/claude-haiku-5.5"),
     ("OpenRouter — Gemini 3.1 Flash Lite", "openrouter:google/gemini-3.1-flash-lite"),
@@ -89,7 +89,7 @@ KEY_ENV_MAP = {
 
 @dataclass
 class AppSettings:
-    provider: str = "ollama:qwen3-vl:4b-instruct"
+    provider: str = "ollama:qwen3-vl:8b-instruct"
     decider: str = "local"
     stt: str = "whisper:small"
     stt_language: str = "en"

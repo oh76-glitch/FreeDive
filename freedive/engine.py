@@ -37,6 +37,7 @@ from freefall.tasks import TaskStore
 from freefall.telemetry import Telemetry
 from freefall.types import Frame
 
+from .app_finder import APP_FINDER
 from .config_store import AppSettings
 from .fast_planner import FastOllamaPlanner, is_complex_task
 from .watcher import ScreenWatcher
@@ -49,7 +50,7 @@ from .uia_bridge import (
     snapshot_elements,
     try_fast_uia_task,
 )
-from .win_helpers import copy_to_clipboard, ensure_ollama_running, open_target
+from .win_helpers import copy_to_clipboard, ensure_ollama_running, focus_hwnd, open_target
 
 
 def _friendly_step(cmd: Command) -> str:
@@ -331,6 +332,11 @@ class WindowsDesktopExecutor(Executor):
             await asyncio.sleep(0.10)
             self.on_fly(sx2, sy2, "Dropping")
 
+        # Ensure target app has keyboard focus before sending `press` or `type` (never moves physical mouse!)
+        if self.live and v in ("press", "type") and self.target_hwnd:
+            focus_hwnd(self.target_hwnd)
+            await asyncio.sleep(0.03)
+
         res = await super().execute(cmd, frame)
         if v not in ("done", "wait", "inspect", "note", "task"):
             status = "error" if res.error else "done"
@@ -451,7 +457,9 @@ class FreeDiveEngine:
         threading.Thread(target=self._warmup_worker, daemon=True, name="freedive-warmup").start()
 
     def _warmup_worker(self) -> None:
-        # 1. Start Ollama and pre-load the selected vision model into GPU VRAM (keep_alive=30m)
+        # 0. Autonomously index installed Windows apps in background (zero hardcoded paths!)
+        APP_FINDER.warm_async()
+        # 1. Start Ollama and pre-load the selected vision model into GPU VRAM (keep_alive=60m)
         if self.settings.provider.startswith("ollama:"):
             ok = ensure_ollama_running(wait_s=15.0)
             if ok:
@@ -902,6 +910,12 @@ class FreeDiveEngine:
                     if not spoke_during_run and summary and summary.strip().lower() not in ("ok", "done", "completed", "answered"):
                         self.on_say(summary)
                     self.on_state("done", "Done")
+                    self.on_task_done("done", summary)
+                elif status == "incomplete":
+                    self._record_recent(norm_task, f"FAILED / incomplete: {summary}")
+                    if not spoke_during_run and summary:
+                        self.on_say(summary)
+                    self.on_state("paused", "Needs help")
                     self.on_task_done("done", summary)
                 elif status == "stopped":
                     self.on_state("paused", "Stopped")
