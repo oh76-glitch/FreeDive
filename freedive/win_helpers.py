@@ -186,6 +186,14 @@ _KNOWN_APPS = {
     "gmail": "https://mail.google.com",
     "github": "https://github.com",
     "chatgpt": "https://chatgpt.com",
+    "gemini": "https://gemini.google.com",
+    "claude": "https://claude.ai",
+    "netflix": "https://www.netflix.com",
+    "twitch": "https://www.twitch.tv",
+    "reddit": "https://www.reddit.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "whatsapp": "whatsapp:",
     "firefox": "firefox",
     "brave": "brave",
     "vscode": "code",
@@ -193,6 +201,9 @@ _KNOWN_APPS = {
     "visual studio code": "code",
     "spotify": "spotify:",
     "discord": "discord:",
+    "steam": "steam://open/main",
+    "epic games": "com.epicgames.launcher://",
+    "epic games launcher": "com.epicgames.launcher://",
     "word": "winword",
     "excel": "excel",
     "powerpoint": "powerpnt",
@@ -208,19 +219,24 @@ _DOMAIN_RE = re.compile(
 
 def _find_start_menu_shortcut(name: str) -> str | None:
     target = name.lower().strip()
+    compact = re.sub(r"[\s\-_]+", "", target)
     roots = [
         Path(os.environ.get("ProgramData", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs",
         Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
+        Path.home() / "Desktop",
+        Path(r"C:\Users\Public\Desktop"),
     ]
     partial: str | None = None
     for root in roots:
         if not root.is_dir():
             continue
-        for lnk in glob.glob(str(root / "**" / "*.lnk"), recursive=True):
+        pattern = "*.lnk" if "desktop" in str(root).lower() else str(Path("**") / "*.lnk")
+        for lnk in glob.glob(str(root / pattern), recursive=("desktop" not in str(root).lower())):
             stem = Path(lnk).stem.lower()
-            if stem == target:
+            stem_compact = re.sub(r"[\s\-_]+", "", stem)
+            if stem == target or (compact and stem_compact == compact):
                 return lnk
-            if target in stem and partial is None:
+            if (target in stem or (len(compact) >= 4 and compact in stem_compact)) and partial is None:
                 partial = lnk
     return partial
 

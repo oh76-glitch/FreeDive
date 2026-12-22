@@ -215,7 +215,11 @@ class WindowsDesktopExecutor(Executor):
             if not self.live:
                 self.on_step(f'{_friendly_step(cmd)} "{info.name[:28]}" (dry-run)', "done", time.perf_counter() - t0)
                 return res
-            ok, how = await asyncio.to_thread(act_on_element, info, v, str(a.get("text", "")), False)
+            auto_enter = (
+                v == "el_type"
+                and any(k in (info.name or "").lower() for k in ("address", "search", "url", "omnibox", "query"))
+            )
+            ok, how = await asyncio.to_thread(act_on_element, info, v, str(a.get("text", "")), auto_enter)
             if ok:
                 res.injected = True
                 action_word = "Clicked" if v == "el_press" else "Typed into" if v == "el_type" else "Focused"
@@ -376,6 +380,7 @@ class FreeDiveEngine:
         self._run_lock: asyncio.Lock | None = None
         self._busy = False
         self._last_scroll: tuple[float, int, int] | None = None
+        self._recent_turns: list[tuple[float, str, str]] = []
 
     @property
     def busy(self) -> bool:
@@ -425,7 +430,7 @@ class FreeDiveEngine:
 
                     httpx.post(
                         "http://127.0.0.1:11434/api/chat",
-                        json={"model": model_name, "messages": [], "keep_alive": "30m"},
+                        json={"model": model_name, "messages": [], "keep_alive": "60m"},
                         timeout=45.0,
                     )
                 except Exception as exc:
@@ -478,9 +483,20 @@ class FreeDiveEngine:
 
     def transcribe_async(self, pcm: bytes, rate: int, callback: Callable[[str, str | None], None]) -> None:
         """Transcribe recorded PCM16 audio on the background loop and invoke callback(text, error)."""
-        if len(pcm) < 3200:  # < 0.1s
+        if len(pcm) < 4800:  # < 0.15s
             callback("", None)
             return
+        # Silence gate: skip pure silence / accidental Ctrl+Space taps in 0ms instead of making Whisper loop!
+        try:
+            import array
+
+            samples = array.array("h")
+            samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+            if samples and max(abs(min(samples)), abs(max(samples))) < 320:
+                callback("", None)
+                return
+        except Exception:
+            pass
 
         async def _do():
             try:
@@ -492,6 +508,16 @@ class FreeDiveEngine:
                 callback("", str(exc))
 
         asyncio.run_coroutine_threadsafe(_do(), self._loop)
+
+    def _record_recent(self, user_text: str, summary: str) -> None:
+        now = time.monotonic()
+        self._recent_turns.append((now, user_text[:100], (summary or "Done")[:100]))
+        self._recent_turns = [t for t in self._recent_turns[-4:] if now - t[0] <= 240.0]
+
+    def _get_recent_context(self) -> list[str]:
+        now = time.monotonic()
+        self._recent_turns = [t for t in self._recent_turns[-4:] if now - t[0] <= 240.0]
+        return [f'User: "{u}" -> {s}' for _ts, u, s in self._recent_turns[-3:]]
 
     def run_task(self, text: str, target_hwnd: int = 0) -> None:
         clean = (text or "").strip()
@@ -521,14 +547,74 @@ class FreeDiveEngine:
         self.on_state("thinking", "Finding target…")
         self.on_log(f"Starting ({mode}): {task_text}")
 
-        # 0. FAST EXACT UIA PATH (0.1–0.4s): maximize/minimize/focus windows, named buttons/tabs/bookmarks, search!
+        # Normalize common casual speech prefixes & Whisper phonetic slips (zero latency!)
+        import re as _re
+
+        norm_task = task_text.strip()
+        for pat, rep in [
+            (r"\bgogill\.com\b", "google.com"),
+            (r"\bgogill\b", "Google"),
+            (r"\banti[\s\-]+gravity\b", "Antigravity"),
+            (r"\byou\s+tube\b", "YouTube"),
+            (r"\bnote\s+pad\b", "Notepad"),
+            (r"^(?:أفتح|افتح)\s+(?:جوجل|قوقل)\s+(?:كران|كروم)$", "open Google Chrome"),
+            (r"^(?:أفتح|افتح)\s+(?:يوتيوب|اليوتيوب)$", "open YouTube"),
+            (r"^(?:أفتح|افتح)\s+(?:جوجل|قوقل)$", "open Google"),
+        ]:
+            norm_task = _re.sub(pat, rep, norm_task, flags=_re.I)
+
+        # Strip casual conversational fillers for Tier 0 single-action matching
+        clean_cmd = _re.sub(
+            r"^(?:(?:okay|ok|alright|so|well|now|um|uh|hey|hi|please|freefall|freedive)[,\s]+|"
+            r"(?:can\s+you|could\s+you|would\s+you|and\s+you|i\s+want\s+(?:you\s+)?to|just)\s+|"
+            r"i\s+(?=(?:open|play|click|press|scroll|search|zoom|type|start|launch)\b))+",
+            "",
+            norm_task,
+            flags=_re.I,
+        ).rstrip("?.!").strip()
+
+        # 0. FAST EXACT UIA & INSTANT APP/SITE LAUNCH PATH (0.1–0.3s)
         # Skipped for multi-step complex tasks so they run the full Plan-and-Execute loop instead of stopping after step 1.
-        complex_task = (not guide) and is_complex_task(task_text)
+        complex_task = (not guide) and is_complex_task(norm_task)
         if not guide and not complex_task:
+            # 0a. Instant single app/site open: "Google Chrome", "open Epic Games", "start Antigravity", "google.com"
+            m_open = _re.match(r"^(?:(?:open|launch|start|run|go\s+to|visit)(?:\s+up)?\s+)?(.+)$", clean_cmd, _re.I)
+            cand = (m_open.group(1).strip() if m_open else "").strip("\"'")
+            explicit_open = bool(_re.match(r"^(?:open|launch|start|run|go\s+to|visit)\b", clean_cmd, _re.I))
+            if cand and len(cand.split()) <= 4 and (explicit_open or "." in cand or cand.lower() in (
+                "google chrome", "chrome", "youtube", "google", "notepad", "calculator", "spotify",
+                "discord", "steam", "epic games", "antigravity", "vs code", "vscode", "edge",
+                "settings", "terminal", "file explorer", "explorer", "whatsapp", "gmail", "github", "chatgpt", "gemini",
+            )):
+                from .win_helpers import _KNOWN_APPS, _DOMAIN_RE, _find_start_menu_shortcut
+
+                cl = cand.lower()
+                is_known = (
+                    cl in _KNOWN_APPS
+                    or bool(_DOMAIN_RE.match(cand))
+                    or cl.startswith(("http://", "https://"))
+                    or (explicit_open and _find_start_menu_shortcut(cand) is not None)
+                )
+                if is_known:
+                    if not live:
+                        self.on_step(f'Would open "{cand}" (dry-run)', "done", 0.05)
+                        self.on_state("done", "Done")
+                        self.on_task_done("done", f'Would open "{cand}"')
+                        self._busy = False
+                        return
+                    ok_open, _kind, opened_lbl = await asyncio.to_thread(open_target, cand)
+                    if ok_open:
+                        self._record_recent(norm_task, f'Opened "{opened_lbl}"')
+                        self.on_step(f'Opened "{opened_lbl}"', "done", 0.15)
+                        self.on_state("done", "Done")
+                        self.on_task_done("done", f'Opened "{opened_lbl}"')
+                        self._busy = False
+                        return
+
             try:
                 fast_res = await asyncio.to_thread(
                     try_fast_uia_task,
-                    task_text,
+                    clean_cmd,
                     fallback_hwnd=target_hwnd,
                     dry_run=not live,
                 )
@@ -541,6 +627,7 @@ class FreeDiveEngine:
                     self.on_draw("trail", {"x1": cx, "y1": cy, "x2": tx, "y2": ty})
                 self.on_fly(tx, ty, fast_res["step"][:28])
                 self.on_step(fast_res["step"], "done", 0.25)
+                self._record_recent(norm_task, fast_res["summary"])
                 self.on_state("done", "Done")
                 self.on_task_done("done", fast_res["summary"])
                 self._busy = False
@@ -705,10 +792,11 @@ class FreeDiveEngine:
                 return None, "", 0
 
             model_name = self.settings.provider.split(":", 1)[1].strip()
+            recent_ctx = self._get_recent_context()
             try:
                 status, summary = await self._fast_planner.run(
                     model=model_name,
-                    task_text=task_text,
+                    task_text=norm_task,
                     executor=executor,
                     gate=gate,
                     killswitch=killswitch,
@@ -717,10 +805,12 @@ class FreeDiveEngine:
                     get_elements=_get_fast_elements,
                     target_hwnd=target_hwnd,
                     language=self.settings.stt_language,
+                    recent_context=recent_ctx,
                     on_state=self.on_state,
                     on_step=self.on_step,
                 )
                 if status == "done":
+                    self._record_recent(norm_task, summary)
                     self.on_state("done", "Done")
                     self.on_task_done("done", summary)
                 elif status == "stopped":

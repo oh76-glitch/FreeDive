@@ -1,15 +1,13 @@
-"""FreeDive Agentic Multi-Step Planner (Plan-and-Execute + Hybrid UIA/Vision + Hard Anti-Repeat Guard).
+"""FreeDive Agentic Multi-Step Planner (Human-Aware Thought + Hybrid UIA/Vision + Anti-Repeat Guard).
 
-Three speeds, one unified engine:
-- Simple tasks: 0.4-1.2s text-only UIA pass, zero planning overhead.
-- Complex multi-step tasks: ~0.5s text-only Task Decomposer creates a compact roadmap,
-  then executes 1 verified action per turn (up to 10 turns) across apps with:
-  * Hard Python-enforced action deduplication (never re-opens the same app, never re-types
-    the same text, never repeats the same click/shortcut in a loop).
-  * Explicit "Already completed (DO NOT REPEAT)" history instead of stale step pointers.
-  * Active foreground window retargeting after `open` / `focus`.
-  * Per-turn UIA-first (~0.8s) -> 1-turn Vision escalation (~4.5s) -> auto-return to UIA.
-  * 16x16 perceptual frame-diff stuck detection + structured trace log (~/.freedive/trace.log).
+Combines ultra-fast local speed with human-natural reasoning:
+- Tier 0 (in engine.py): 0.15-0.3s instant single-app/site launch, media controls, and direct UIA.
+- Tier 1 (UIA-first, ~0.5-1.1s): compact 1-line `think:` reasoning (~80ms on GPU) + 1 verified action
+  from the live Windows UI tree (zero screenshot encoding!).
+- Tier 2 (1-turn Vision fallback, ~4.5s): escalates only when visual inspection is genuinely needed,
+  then returns automatically to 0.8s UIA on the next step.
+- Complex multi-step tasks: ~0.4s text-only Task Decomposer + cross-request short-term memory +
+  hard Python action deduplication + active window following + trace logging (~/.freedive/trace.log).
 """
 
 from __future__ import annotations
@@ -41,6 +39,16 @@ from .win_helpers import get_foreground_hwnd
 TRACE_PATH = Path.home() / ".freedive" / "trace.log"
 
 
+def _trace(msg: str) -> None:
+    try:
+        TRACE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%H:%M:%S")
+        with TRACE_PATH.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
 def _language_hint(code: str) -> str:
     c = (code or "auto").strip().lower()
     if c in ("", "auto"):
@@ -53,18 +61,8 @@ def _language_hint(code: str) -> str:
     name = LANGUAGE_NAMES.get(c, c.upper())
     return (
         f"Language: {name} ({c}). User commands may be in {name} or mixed {name}+English while Windows/browser UI "
-        f"labels are often in English. Translate user intent to the matching UI controls, and write say \"...\" replies in {name}."
+        f"labels are often in English. Translate intent to the matching UI controls, and write say \"...\" replies in {name}."
     )
-
-
-def _trace(msg: str) -> None:
-    try:
-        TRACE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%H:%M:%S")
-        with TRACE_PATH.open("a", encoding="utf-8") as f:
-            f.write(f"[{ts}] {msg}\n")
-    except Exception:
-        pass
 
 
 def _hwnd_title(hwnd: int) -> str:
@@ -89,19 +87,19 @@ _SEQ_RE = re.compile(
     re.I,
 )
 _ACTION_VERB_RE = re.compile(
-    r"\b(?:open|launch|go\s+to|navigate|search|find|look\s+up|click|press|select|play|pause|"
-    r"type|write|draft|save|copy|paste|download|upload|close|switch|scroll|compare|summarize|"
-    r"create|make|send|reply|fill|rename|delete|move|check|turn\s+on|turn\s+off|enable|disable|export)\b",
+    r"\b(?:open|launch|start|go\s+to|navigate|search|find|look\s+for|look\s+up|watch|browse|pick|"
+    r"click|press|select|play|pause|type|write|draft|save|copy|paste|download|upload|close|switch|"
+    r"scroll|compare|summarize|create|make|send|reply|fill|rename|delete|move|check|turn\s+on|turn\s+off|"
+    r"enable|disable|export)\b",
     re.I,
 )
 _COMPLEX_KEYWORD_RE = re.compile(
     r"\b(?:compare|summarize|research|step\s+by\s+step|workflow|multi[- ]step|and\s+save|"
-    r"and\s+send|and\s+play|and\s+open|and\s+click|and\s+search|and\s+type|and\s+write|"
-    r"and\s+copy|and\s+summarize|and\s+tell\s+me|write\s+a\b|draft\s+a\b|fill\s+out|set\s+up)\b",
+    r"and\s+send|and\s+play|and\s+open|and\s+click|and\s+search|and\s+look\s+for|and\s+find|"
+    r"and\s+watch|and\s+type|and\s+write|and\s+copy|and\s+summarize|and\s+tell\s+me|"
+    r"write\s+a\b|draft\s+a\b|fill\s+out|set\s+up)\b",
     re.I,
 )
-
-
 _AR_MULTI_RE = re.compile(
     r"(?:ثم|وبعدين|بعدين|بعدها|واكتب|واحفظ|وابحث|وشغل|وافتح|واقفل|وانسخ)"
 )
@@ -129,54 +127,58 @@ def is_complex_task(task_text: str) -> bool:
 
 DECOMPOSER_SYSTEM_PROMPT = """Break a Windows task into 2 to 5 short numbered steps (1. ..., 2. ...). No markdown or prose.
 Rules:
-- Only include steps the user actually asked for (never add extra steps like closing apps unless asked).
-- Write "Open <app or https://url>" directly (never "Press Win+S" or Start Menu search)."""
+- Understand casual or slightly misheard human speech (infer what the user really meant).
+- Only include steps the user actually asked for (never add closing apps or Task Manager unless asked).
+- Use direct actions like "Open https://youtube.com" or "Open Notepad" (never "Press Win+S")."""
 
-UIA_SYSTEM_PROMPT = """You control a Windows PC one verified step at a time using the live UI list.
-Reply ONLY with ONE command (or `type #N "text"` followed by `press return`). No markdown or prose.
+UIA_SYSTEM_PROMPT = """You are FreeDive, a smart, fast Windows assistant that understands natural human speech (including casual phrasing, slang, or small voice-recognition slips like "gogill"->"google", "and you open"->"open").
+Always start with ONE very short `think:` line (max 14 words) reasoning about what the user actually wants and the best next step, then output ONE command (or `type #N "text"` + `press return`). No markdown.
+
 Commands:
-press #N           (click element #N ONLY if its exact quoted name in UI matches your target)
-type #N "text"     (type into field #N)
-type "text"        (type into the currently focused editor/field)
+think: short reason (always 1 line first)
+press #N           (click element #N ONLY if its exact quoted name in UI matches your target — NO trailing text after #N!)
+type #N "text"     (type into field #N; search/address fields auto-press Enter)
+type "text"        (type into currently focused editor/field)
 press KEY          (return, tab, escape, space, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+f4, backspace)
-open "AppOrURL"    (launch a Windows app, folder, or https:// URL)
-focus "WindowName" (switch to an already-open window in Open windows)
+open "AppOrURL"    (launch Windows app, folder, or https:// URL directly — prefer this over typing URLs into address bars!)
+focus "WindowName" (switch to an open window)
 scroll 500 500 0 360   (positive=down, negative=up)
 wait 1000          (wait ms for loading)
 note "fact"        (save a fact to Memory)
-say "answer"       (answer a question)
-need_vision        (output ONLY this word if the target is NOT clearly listed in UI, e.g. video thumbnail, icon, image, canvas, or visual check)
-done "summary"     (emit this IMMEDIATELY once all parts of the Task are finished)
+say "reply"        (talk/answer naturally to the user)
+need_vision        (output this when the target is visual and NOT listed in UI, e.g. video thumbnail, picture, icon, or visual question)
+done "summary"     (emit IMMEDIATELY once the user's goal is achieved)
 
-Critical rules:
-- NEVER repeat any action listed in "Already completed". Move straight to the NEXT unfinished step, or emit `done "ok"` if finished!
-- Output ONLY the SINGLE next action for the current screen — NEVER chain `open` and `type` in the same turn.
-- NEVER guess a random `#N` element. If the button/link/video you need is not in `UI:`, output ONLY: need_vision
-- If the user asks a question answered by Window/UI, reply with: say "..." then done "ok"."""
+Rules:
+- If the user is chatting, greeting you, checking the mic ("can you hear me?", "hello", "thanks"), or asking a question answered by the screen: DO NOT click anything! Reply naturally with `say "..."` then `done "ok"`.
+- NEVER repeat anything listed in "Already completed". Move to the NEXT unfinished step, or emit `done "ok"` if done!
+- NEVER guess a random `#N` element. If the target isn't in UI:, output `need_vision`.
+- For opening apps/websites (YouTube, Google, Notepad, Chrome, Epic Games), prefer `open "https://youtube.com"` or `open "Notepad"` directly."""
 
-VISION_SYSTEM_PROMPT = """You control a Windows PC one verified step at a time using the screenshot (0-1000 coordinate grid: 0,0 top-left, 1000,1000 bottom-right).
-Reply ONLY with ONE command (or `type "text"` then `press return`). No markdown or prose.
+VISION_SYSTEM_PROMPT = """You are FreeDive, a smart Windows assistant using the screenshot (0-1000 grid: 0,0 top-left, 1000,1000 bottom-right).
+Start with ONE short `think:` line (max 14 words), then output ONE command (or `type "text"` + `press return`). No markdown.
+
 Commands:
+think: short reason
 click X Y
 double X Y
 rightclick X Y
 scroll X Y 0 DY    (DY=360 down, DY=-360 up)
 type "text"
 press KEY          (return, tab, escape, space, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+f4, backspace)
-press #N           (click numbered UI element #N)
-type #N "text"     (type into #N)
-open "AppOrURL"    (open Windows app, folder, or https:// URL)
-focus "WindowName" (switch to an open window)
+press #N           (click numbered UI element #N — no extra words after #N)
+type #N "text"
+open "AppOrURL"
+focus "WindowName"
 wait 1000
 note "fact"
-say "answer"
+say "reply"
 done "summary"
 
-Critical rules:
-- NEVER repeat any action listed in "Already completed". Move to the NEXT unfinished step, or emit `done "ok"` if finished!
-- Output ONLY the SINGLE next action visible on THIS screenshot.
-- If the user asks a question (what/who/where/describe/tell me/read), reply ONLY with: say "short factual answer" then done "ok". Do NOT click or type.
-- Click visible targets directly (videos, thumbnails, buttons, links) rather than searching."""
+Rules:
+- If the user is chatting or asking a question about the screen, reply ONLY with `say "short factual answer"` then `done "ok"`. Do NOT click or type.
+- NEVER repeat anything in "Already completed". Move to the next unfinished step or emit `done "ok"`.
+- Click visible targets directly (videos, thumbnails, buttons, links)."""
 
 _GUIDE_SYSTEM_PROMPT = """You guide a user on Windows without clicking. Reply ONLY with command lines on a 0-1000 grid:
 point X Y "label"
@@ -200,12 +202,6 @@ def _sig_diff(a: bytes | None, b: bytes | None) -> float:
 
 
 def _cmd_dedup_key(cmd: Command) -> tuple[str, str]:
-    """Return (scope, key) for hard anti-repeat enforcement.
-
-    scope == 'task': never repeat anywhere in the same task (e.g. open same app, type exact same text).
-    scope == 'consecutive': never repeat twice in a row (e.g. click same spot, press same shortcut).
-    scope == 'repeatable': allowed to repeat (scroll, wait, say, done).
-    """
     v, a = cmd.verb, cmd.args
     if v == "open":
         tgt = str(a.get("text") or a.get("target") or "").strip().lower()
@@ -214,7 +210,6 @@ def _cmd_dedup_key(cmd: Command) -> tuple[str, str]:
         txt = str(a.get("text") or "").strip().lower()
         return ("task", f"type:{txt}")
     if v in ("click", "double"):
-        # Bucket coordinates within 12px so jittery re-clicks on the exact same pixel are caught too
         bx = int(a.get("x", 0)) // 12
         by = int(a.get("y", 0)) // 12
         return ("consecutive", f"{v}:{bx},{by}")
@@ -222,7 +217,6 @@ def _cmd_dedup_key(cmd: Command) -> tuple[str, str]:
         return ("consecutive", f"{v}:{a.get('el')}")
     if v == "press":
         keys = "+".join(str(k).lower() for k in (a.get("keys") or []))
-        # Navigation keys like tab/down/backspace can repeat, but shortcuts/return shouldn't loop blindly
         if keys in ("tab", "down", "up", "left", "right", "backspace"):
             return ("repeatable", f"press:{keys}")
         return ("consecutive", f"press:{keys}")
@@ -327,6 +321,8 @@ def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
     if not line:
         return None
     low = line.lower()
+    if low.startswith(("think:", "thought:", "reasoning:")):
+        return ("think", line.split(":", 1)[1].strip()[:180])
     if low in ("step_done", "step done", "next_step", "next step"):
         return ("step_done", None)
     m_note = re.match(r'^note\s+["\'](.+)["\']$', line, re.I)
@@ -342,28 +338,59 @@ def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
     return None
 
 
-def _normalize_line(raw: str, frame_w: int, frame_h: int, table: ElementTable | None) -> Command | None:
+def _normalize_line(
+    raw: str, frame_w: int, frame_h: int, table: ElementTable | None, *, last_verb: str = ""
+) -> Command | None:
     line = raw.strip().strip("`").lstrip("-*• ").strip()
     if not line:
         return None
-    # Fix `type "Ctrl+S"` / `type "Alt+F4"` emitted by small models -> `press ctrl+s`
+
+    # 1. Strip trailing quoted label after `press #25 "Home"` or `click #8 "Address bar"` (real 4B failure mode!)
+    m_el_lbl = re.match(r"^(press|click|focus)\s+(#\d+)\s+[\"'].*[\"']$", line, re.I)
+    if m_el_lbl:
+        line = f"{m_el_lbl.group(1).lower()} {m_el_lbl.group(2)}"
+
+    # 2. Fix bare `press` right after `type` -> `press return`
+    if line.lower() == "press" and last_verb in ("type", "el_type"):
+        line = "press return"
+
+    # 3. Fix `press 511 287` (two ints) -> `click 511 287`
+    m_press_xy = re.match(r"^press\s+(\d+)[,\s]+(\d+)$", line, re.I)
+    if m_press_xy:
+        line = f"click {m_press_xy.group(1)} {m_press_xy.group(2)}"
+
+    # 4. Fix `press 9` (missing `#` when #9 exists in live UI table!) -> `press #9`
+    m_bare_el = re.match(r"^(press|click)\s+(\d{1,3})$", line, re.I)
+    if m_bare_el and table is not None and int(m_bare_el.group(2)) in table.elements:
+        line = f"press #{m_bare_el.group(2)}"
+
+    # 5. Fix `press ctrl + shift + esc` (spaces around `+`) -> `press ctrl+shift+esc`
+    if line.lower().startswith("press ") and "+" in line:
+        key_part = re.sub(r"\s*\+\s*", "+", line[6:].strip())
+        line = f"press {key_part}"
+
+    # 6. Fix `type "Ctrl+S"` / `type "Alt+F4"` emitted by small models -> `press ctrl+s`
     m_type_key = re.match(r'^type\s+["\']((?:ctrl|alt|shift|win)\+[a-z0-9]+|enter|return|escape|tab)["\']$', line, re.I)
     if m_type_key:
         line = f"press {m_type_key.group(1).lower()}"
-    # Fix swapped `type "text" #N` emitted by smaller models -> `type #N "text"`
+
+    # 7. Fix swapped `type "text" #N` emitted by smaller models -> `type #N "text"`
     m_swap = re.match(r'^type\s+(".*?"|\'.*?\')\s+(#\d+)$', line, re.I)
     if m_swap:
         line = f"type {m_swap.group(2)} {m_swap.group(1)}"
-    # Strip wrapping `cmd(a, b)` parentheses on coordinate verbs
+
+    # 8. Strip wrapping `cmd(a, b)` parentheses on coordinate verbs
     m_call = re.match(r"^([A-Za-z_]+)\s*\(([^)]+)\)$", line)
     if m_call and m_call.group(1).lower() in (
         "click", "double", "rightclick", "move", "scroll", "point", "circle", "arrow", "highlight"
     ):
         line = f"{m_call.group(1)} {m_call.group(2).replace(',', ' ')}"
-    # Handle `rightclick X Y` convenience alias
+
+    # 9. Handle `rightclick X Y` convenience alias
     m_rc = re.match(r"^rightclick\s+(\d+)[,\s]+(\d+)$", line, re.I)
     if m_rc:
         line = f"click {m_rc.group(1)} {m_rc.group(2)} right"
+
     parts = line.split()
     verb = parts[0].lower()
     if verb in ("click", "double", "move", "point") and len(parts) >= 3:
@@ -431,7 +458,7 @@ async def _wait_for_opened_window(old_hwnd: int, hint: str, timeout_s: float = 2
 
 
 class FastOllamaPlanner:
-    """Agentic 2-stage streaming Ollama planner with Plan-and-Execute, hard deduplication, and self-correction."""
+    """Human-aware 2-stage streaming Ollama planner with 1-line thought, memory, and anti-repeat guard."""
 
     def __init__(self) -> None:
         self._client: httpx.AsyncClient | None = None
@@ -460,16 +487,25 @@ class FastOllamaPlanner:
         model: str,
         task_text: str,
         language: str = "en",
+        active_window: str = "",
+        recent_context: list[str] | None = None,
     ) -> list[str]:
-        lang_line = f"{_language_hint(language)}\n" if language not in ("", "en") else ""
+        parts: list[str] = []
+        if language not in ("", "en"):
+            parts.append(_language_hint(language))
+        if active_window:
+            parts.append(f"Current window: {active_window[:80]}")
+        if recent_context:
+            parts.append("Recent conversation:\n" + "\n".join(recent_context[-2:]))
+        parts.append(f"Task: {task_text}")
         payload = {
             "model": model,
             "stream": False,
-            "keep_alive": "30m",
-            "options": {"temperature": 0.0, "num_predict": 90},
+            "keep_alive": "60m",
+            "options": {"temperature": 0.0, "num_predict": 95},
             "messages": [
                 {"role": "system", "content": DECOMPOSER_SYSTEM_PROMPT},
-                {"role": "user", "content": f"{lang_line}Task: {task_text}"},
+                {"role": "user", "content": "\n".join(parts)},
             ],
         }
         try:
@@ -519,10 +555,10 @@ class FastOllamaPlanner:
         payload = {
             "model": model,
             "stream": True,
-            "keep_alive": "30m",
+            "keep_alive": "60m",
             "options": {
                 "temperature": 0.0 if b64_img is None else 0.1,
-                "num_predict": 60 if b64_img is None else 85,
+                "num_predict": 85 if b64_img is None else 105,
             },
             "messages": [
                 {"role": "system", "content": sys_prompt},
@@ -535,6 +571,7 @@ class FastOllamaPlanner:
         turn_cmds: list[str] = []
         turn_keys: set[str] = set()
         duplicate_blocked: list[str] = []
+        thought_text = ""
         saw_done = False
         saw_say_only = False
         acted = False
@@ -548,7 +585,7 @@ class FastOllamaPlanner:
 
         async def _handle_line(raw_line: str) -> bool:
             nonlocal need_vision, saw_done, saw_say_only, acted, last_verb
-            nonlocal retarget_hwnd, last_summary, blocked_reason
+            nonlocal retarget_hwnd, last_summary, blocked_reason, thought_text
             clean_raw = raw_line.strip()
             if clean_raw:
                 raw_lines.append(clean_raw)
@@ -559,6 +596,9 @@ class FastOllamaPlanner:
             meta = _parse_meta_directive(raw_line)
             if meta is not None:
                 kind, val = meta
+                if kind == "think":
+                    thought_text = str(val)
+                    return False
                 if kind == "step_done":
                     return acted
                 if kind == "note":
@@ -602,7 +642,7 @@ class FastOllamaPlanner:
                         on_step(f"Waited {ms / 1000:.1f}s", "done", ms / 1000.0)
                     return True
 
-            cmd = _normalize_line(raw_line, frame.width, frame.height, table)
+            cmd = _normalize_line(raw_line, frame.width, frame.height, table, last_verb=last_verb)
             if cmd is None:
                 return False
             if cmd.verb == "done":
@@ -610,7 +650,16 @@ class FastOllamaPlanner:
                 saw_done = True
                 return True
 
-            # HARD PYTHON DEDUPLICATION GUARD (never lets a 4B model redo completed steps!)
+            # ROLE SAFETY GUARD: never let `type #N "..."` type into a non-text button/menu!
+            if cmd.verb == "el_type" and table is not None:
+                el_info = table.elements.get(cmd.args.get("el"))
+                if isinstance(el_info, dict) and str(el_info.get("role") or "").lower() not in ("field", "combobox", "edit", "searchfield"):
+                    if b64_img is None:
+                        need_vision = True
+                        return True
+                    return False
+
+            # HARD PYTHON DEDUPLICATION GUARD
             scope, dkey = _cmd_dedup_key(cmd)
             if scope == "task" and dkey in seen_task_keys:
                 duplicate_blocked.append(cmd.raw)
@@ -619,8 +668,7 @@ class FastOllamaPlanner:
                 duplicate_blocked.append(cmd.raw)
                 return False
 
-            # STRICT 1-ACTION-PER-TURN GUARD:
-            # Only allow chaining `press return` right after `type`/`el_type`, or `say` after anything.
+            # STRICT 1-ACTION-PER-TURN GUARD (allow chaining `press return` right after `type`/`el_type`, or `say`)
             if acted and cmd.verb != "say":
                 is_submit_enter = (
                     last_verb in ("type", "el_type")
@@ -650,10 +698,10 @@ class FastOllamaPlanner:
                 last_verb = "open"
                 if live:
                     target_str = str(cmd.args.get("text") or cmd.args.get("target") or "")
-                    new_fg = await _wait_for_opened_window(cur_target_hwnd, target_str, timeout_s=2.2)
+                    new_fg = await _wait_for_opened_window(cur_target_hwnd, target_str, timeout_s=2.0)
                     if new_fg:
                         retarget_hwnd = new_fg
-                return True  # Always re-observe newly opened app/URL!
+                return True
 
             if cmd.verb == "say":
                 saw_say_only = not acted
@@ -721,8 +769,8 @@ class FastOllamaPlanner:
             }
 
         _trace(
-            f"turn={turn} stage={stage} ttft={ttft_s}s raw={raw_lines!r} ran={turn_cmds!r} "
-            f"dup_blocked={duplicate_blocked!r} need_vision={need_vision} done={saw_done}"
+            f"turn={turn} stage={stage} ttft={ttft_s}s think={thought_text!r} raw={raw_lines!r} "
+            f"ran={turn_cmds!r} dup_blocked={duplicate_blocked!r} need_vision={need_vision} done={saw_done}"
         )
 
         return {
@@ -751,11 +799,12 @@ class FastOllamaPlanner:
         get_elements: Callable[[Frame, DisplayGeometry, int], Any],
         target_hwnd: int = 0,
         language: str = "en",
+        recent_context: list[str] | None = None,
         max_turns: int | None = None,
         on_state: Callable[[str, str], None] | None = None,
         on_step: Callable[[str, str, float], None] | None = None,
     ) -> tuple[str, str]:
-        """Run an adaptive agentic loop: fast 1-step for simple requests, Plan-and-Execute for complex workflows."""
+        """Run an adaptive human-aware loop: 1-step fast lane for simple tasks, Plan-and-Execute for complex ones."""
         client = await self._http()
         complex_mode = (not guide) and is_complex_task(task_text)
         turn_limit = max_turns if max_turns is not None else (10 if complex_mode else 4)
@@ -786,7 +835,15 @@ class FastOllamaPlanner:
         if complex_mode:
             if on_state:
                 on_state("thinking", "Planning steps…")
-            plan = await self._decompose_task(client=client, model=model, task_text=task_text, language=language)
+            active_title = _hwnd_title(target_hwnd)
+            plan = await self._decompose_task(
+                client=client,
+                model=model,
+                task_text=task_text,
+                language=language,
+                active_window=active_title,
+                recent_context=recent_context,
+            )
             self.last_plan = list(plan)
             _trace(f"plan={plan!r}")
             if plan and on_step:
@@ -834,7 +891,7 @@ class FastOllamaPlanner:
                         use_vision_this_turn = True
                         stuck_hint = (
                             "HINT: Your previous action had NO visible effect on screen. "
-                            "Inspect the screenshot and try a DIFFERENT button/coordinate/shortcut, or emit `done \"ok\"` if the task is already complete."
+                            "Inspect the screenshot and try a DIFFERENT button/coordinate/shortcut, or emit `done \"ok\"` if complete."
                         )
                     else:
                         _trace("=== END stuck_stop ===")
@@ -852,6 +909,8 @@ class FastOllamaPlanner:
                     parts.append(f"Window: {win_title[:90]}")
                 if open_wins:
                     parts.append("Open windows: " + ", ".join(t[:32] for _h, t in open_wins))
+                if recent_context:
+                    parts.append("Recent conversation:\n" + "\n".join(recent_context[-2:]))
                 parts.append(f"Task: {task_text}")
                 if plan:
                     parts.append("Plan: " + " -> ".join(f"{i + 1}. {s}" for i, s in enumerate(plan)))
@@ -864,14 +923,14 @@ class FastOllamaPlanner:
                 if stuck_hint:
                     parts.append(stuck_hint)
                 if include_turn:
-                    parts.append(f"Turn {turn}/{turn_limit}. Emit the SINGLE next remaining step from Plan; emit `done \"ok\"` ONLY after every step is done.")
+                    parts.append(f"Turn {turn}/{turn_limit}. Start with `think:`, then emit ONE next command (or `done \"ok\"` if finished).")
                 else:
-                    parts.append("Emit the SINGLE next remaining step from Plan; emit `done \"ok\"` ONLY after every step is done.")
+                    parts.append("Start with `think:`, then emit ONE next command (or `say`+`done` if conversational / finished).")
                 return "\n".join(parts)
 
             outcome: dict[str, Any] | None = None
 
-            # --- STAGE 1: Ultra-Fast Text-Only UIA Pass (~0.4-1.2s, ZERO vision encoding!) ---
+            # --- STAGE 1: Ultra-Fast Text-Only UIA Pass (~0.4-1.1s, ZERO vision encoding!) ---
             if not use_vision_this_turn and table is not None and len(table) > 0:
                 outcome = await self._stream_turn(
                     client=client,
@@ -957,12 +1016,10 @@ class FastOllamaPlanner:
             prev_sig = cur_sig
             prev_win_title = win_title
 
-            # Trust `done` immediately — NEVER override it into looping!
             if outcome.get("saw_done") or guide or outcome.get("saw_say_only"):
                 _trace(f"=== END done summary={last_summary!r} ===")
                 return "done", last_summary or "Done"
 
-            # If a duplicate action was hard-blocked and nothing new ran:
             if dup_blocked and not turn_cmds:
                 dup_block_streak += 1
                 if dup_block_streak >= 2:
