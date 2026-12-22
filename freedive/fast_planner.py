@@ -37,6 +37,7 @@ from freefall.types import DisplayGeometry, Frame
 
 from .app_finder import APP_FINDER
 from .config_store import LANGUAGE_NAMES
+from .office_tools import add_calendar_event, create_excel_spreadsheet, create_word_document
 from .uia_bridge import bg_scroll_point, focus_window_by_name, list_open_windows, snapshot_elements
 from .win_helpers import get_foreground_hwnd, open_target
 
@@ -142,7 +143,8 @@ _COMPLEX_KEYWORD_RE = re.compile(
     r"\b(?:compare|summarize|research|step\s+by\s+step|workflow|multi[- ]step|and\s+save|"
     r"and\s+send|and\s+play|and\s+open|and\s+click|and\s+search|and\s+look\s+for|and\s+find|"
     r"and\s+watch|and\s+type|and\s+write|and\s+copy|and\s+summarize|and\s+tell\s+me|"
-    r"write\s+a\b|draft\s+a\b|fill\s+out|set\s+up)\b",
+    r"write\s+a\b|draft\s+a\b|fill\s+out|set\s+up|change\s+(?:the\s+)?settings?|settings?\s+(?:of|in|for)|"
+    r"make\s+(?:the\s+)?default|set\s+.+\s+as\s+default|default\s+search\s+engine|configure)\b",
     re.I,
 )
 _AR_MULTI_RE = re.compile(
@@ -172,13 +174,16 @@ def is_complex_task(task_text: str) -> bool:
 
 DECOMPOSER_SYSTEM_PROMPT = """Break a Windows task into 2 to 4 short numbered steps (1. ..., 2. ...). No markdown or prose.
 Rules:
-- Read the Current Screen Context (Window, URL/File, Open tabs, Visible text) FIRST to understand what the user is already looking at!
-- If an app/site is already in Open tabs, switch to that tab instead of reopening it.
-- For searching YouTube or Google, write "Search YouTube for <query>" or "Search Google for <query>" in 1 step (NEVER "Open youtube.com, click search bar, type...").
+- Read Current Screen Context (Window, URL/File, Open tabs, Visible text) FIRST to understand what the user is looking at!
+- For Chrome settings, ALWAYS make Step 1: `Open chrome://settings/search` (for search engine) or `Open chrome://settings` (NEVER "Click three-dot menu").
+- For Windows settings, make Step 1: `Open ms-settings:<page>`.
+- For creating Word documents, Excel spreadsheets, or Calendar events, use `create_doc`, `create_excel`, or `add_calendar` directly in Step 1 (NEVER open Word/Excel manually!).
+- For searching YouTube or Google, write "Search YouTube for <query>" or "Search Google for <query>" in 1 step.
 - Only include steps the user actually asked for."""
 
-UIA_SYSTEM_PROMPT = """You are FreeDive, a Skydive-class Windows AI assistant that ALWAYS reads what is currently on the user's screen (Window, Current URL/File, Open tabs, Visible on screen, UI) to infer what the user is trying to do.
-Always start with ONE concise `think:` line (max 14 words) explaining what you see on screen and what the user wants, then emit 1 command (or a short same-window keyboard sequence like `press f`, `press k`, `repeat 12 press l`). No markdown.
+UIA_SYSTEM_PROMPT = """You are FreeDive — a sharp, witty, confident Windows AI co-pilot (like JARVIS + Skydive). You ALWAYS read what is currently on screen (Window, Current URL/File, Open tabs, Visible on screen, UI) to understand what the user is trying to do.
+Voice & personality: crisp, natural, friendly, proactive, never robotic; own any hiccup honestly and fix it fast.
+Always start with ONE concise `think:` line (max 14 words) explaining what you see on screen and what the user wants, then emit 1 command (or an atomic focus->type->enter chain or same-window keyboard sequence). No markdown.
 
 Commands:
 think: what's on screen + what user wants (max 14 words)
@@ -187,12 +192,15 @@ type #N "text"        (type into a page text field #N; NEVER type YouTube search
 type "text"           (type into currently focused editor/field)
 press KEY             (return, tab, escape, space, k, f, m, c, l, j, left, right, up, down, win+up, win+down, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+left, alt+right, f5, alt+f4)
 repeat N press KEY    (repeat key N times, max 25 — e.g. `repeat 12 press l` skips +2 minutes on YouTube!)
-open "AppFileOrURL"   (autonomously finds & launches ANY installed Windows app, file, folder, or https:// URL!)
+open "AppFileOrURL"   (autonomously launches ANY Windows app, file, folder, https:// URL, chrome://settings/search, or ms-settings: page!)
 youtube_search "q"    (jump directly to YouTube search results in Chrome in 1 step — ALWAYS prefer this over Chrome's address bar!)
 web_search "q"        (jump directly to Google search results in Chrome in 1 step!)
 scroll_find "text"    (scroll down until "text" appears)
 focus "WindowName"    (switch to an open window)
 run_ps "command"      (run a safe PowerShell command to read files/paths, inspect system, create files/folders, control volume; output returns next turn!)
+create_doc "Title" "Body text with \\n paragraphs"   (writes a real Word .docx file on Desktop and opens it in Word!)
+create_excel "Title" "Col1,Col2 | val1,val2 | Total,=SUM(B2:B2)"  (builds a real Excel .xlsx spreadsheet with formulas on Desktop and opens it in Excel!)
+add_calendar "Title" "YYYY-MM-DD HH:MM" 60  (saves .ics event and opens pre-filled Google Calendar event in Chrome!)
 scroll 500 500 0 360  (positive=down, negative=up)
 wait 1000             (wait ms)
 note "fact"           (save fact to Memory)
@@ -200,18 +208,21 @@ say "reply"           (speak/answer user naturally)
 need_vision           (use when you must SEE the pixels: video thumbnails, PDF pages, images, icons, visual questions)
 done "brief feedback" (emit ONLY after you actually completed the goal — NEVER claim done if a previous attempt FAILED!)
 
-Key Windows & YouTube shortcuts you know:
+Key Windows, Chrome & YouTube shortcuts you know:
+- Chrome settings: `open "chrome://settings/search"` (default search engine), `open "chrome://settings"` (general settings), `open "chrome://extensions"`, `open "chrome://downloads"`.
+- Windows settings: `open "ms-settings:display"`, `open "ms-settings:sound"`, `open "ms-settings:defaultapps"`, `open "ms-settings:bluetooth"`.
 - YouTube/video: `f` = fullscreen, `k` = play/pause, `l` = +10s (`repeat 12 press l` = +2 min!), `j` = -10s, `m` = mute, `c` = captions.
 - Windows: `win+up` = maximize window, `alt+f4` = close window, `ctrl+l` = browser URL bar.
 
 Rules:
+- ALWAYS prefer `create_doc` for Word documents, `create_excel` for Excel spreadsheets, `add_calendar` for calendar events, and `open "chrome://settings/search"` for Chrome search engine settings (NEVER open Word/Excel/calendar.google.com manually!).
 - ALWAYS use Window, Current URL/File, Open tabs, and Visible on screen to understand ambiguous pronouns ("this", "it", "that file", "switch to YouTube", "summarize this") and repair slight voice-transcription slips!
 - If the user asks about a PDF, image, video, or page content not fully shown in Visible on screen, emit `need_vision` (or `run_ps` to read a local file!) so you actually inspect it instead of guessing.
 - If the user says you didn't do something or a previous step FAILED, DO NOT claim "already done" — actually perform the action now!
 - NEVER repeat anything in "Already completed". Move to the next unfinished step or emit `done "..."`."""
 
-VISION_SYSTEM_PROMPT = """You are FreeDive, a smart Windows assistant using the screenshot (0-1000 grid: 0,0 top-left, 1000,1000 bottom-right).
-Start with ONE short `think:` line (max 14 words), then output ONE command (or `type "text"` + `press return`). No markdown.
+VISION_SYSTEM_PROMPT = """You are FreeDive — a sharp, friendly, confident Windows AI co-pilot using the screenshot (0-1000 grid: 0,0 top-left, 1000,1000 bottom-right).
+Start with ONE short `think:` line (max 14 words), then output ONE command (or `click X Y` -> `type "text"` -> `press return`). No markdown.
 
 Commands:
 think: short reason
@@ -402,6 +413,16 @@ def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
     m_ps = re.match(r'^run_ps\s+["\'](.+)["\']$', line, re.I)
     if m_ps:
         return ("run_ps", m_ps.group(1).strip()[:300])
+    m_doc = re.match(r'^create_doc\s+["\']([^"\']+)["\']\s+["\'](.+)["\']$', line, re.I)
+    if m_doc:
+        return ("create_doc", (m_doc.group(1).strip(), m_doc.group(2).strip()))
+    m_xls = re.match(r'^create_excel\s+["\']([^"\']+)["\']\s+["\'](.+)["\']$', line, re.I)
+    if m_xls:
+        return ("create_excel", (m_xls.group(1).strip(), m_xls.group(2).strip()))
+    m_cal = re.match(r'^add_calendar\s+["\']([^"\']+)["\']\s+["\']([^"\']+)["\'](?:\s+(\d+))?(?:\s+["\']([^"\']*)["\'])?$', line, re.I)
+    if m_cal:
+        mins = int(m_cal.group(3)) if m_cal.group(3) else 60
+        return ("add_calendar", (m_cal.group(1).strip(), m_cal.group(2).strip(), mins, (m_cal.group(4) or "").strip()))
     m_wait = re.match(r"^(?:wait|sleep)\s+(\d+)(?:\s*ms)?$", line, re.I)
     if m_wait:
         ms = max(100, min(4000, int(m_wait.group(1))))
@@ -648,7 +669,7 @@ class FastOllamaPlanner:
             "keep_alive": "60m",
             "options": {
                 "temperature": 0.0 if b64_img is None else 0.1,
-                "num_predict": 140 if b64_img is None else 140,
+                "num_predict": 260 if b64_img is None else 160,
             },
             "messages": [
                 {"role": "system", "content": sys_prompt},
@@ -666,6 +687,7 @@ class FastOllamaPlanner:
         saw_say_only = False
         acted = False
         last_verb = ""
+        last_had_error = False
         need_vision = False
         retarget_hwnd = 0
         last_summary = ""
@@ -674,7 +696,7 @@ class FastOllamaPlanner:
         ttft_s: float | None = None
 
         async def _handle_line(raw_line: str) -> bool:
-            nonlocal need_vision, saw_done, saw_say_only, acted, last_verb
+            nonlocal need_vision, saw_done, saw_say_only, acted, last_verb, last_had_error
             nonlocal retarget_hwnd, last_summary, blocked_reason, thought_text
             clean_raw = raw_line.strip()
             if clean_raw:
@@ -843,6 +865,69 @@ class FastOllamaPlanner:
                     if on_step:
                         on_step(f"Ran system tool ({'ok' if ok_ps else 'blocked'})", "done" if ok_ps else "error", time.perf_counter() - t_p)
                     return True
+                if kind == "create_doc":
+                    if acted:
+                        return True
+                    doc_title, doc_body = val
+                    t_d = time.perf_counter()
+                    if live:
+                        ok_d, path_or_err, fname = await asyncio.to_thread(create_word_document, doc_title, doc_body, open_after=True)
+                    else:
+                        ok_d, path_or_err, fname = True, f"Desktop/{doc_title}.docx", f"{doc_title}.docx"
+                    acted = True
+                    last_verb = "create_doc"
+                    turn_cmds.append(f'create_doc "{doc_title}"')
+                    history.append(f'Turn {turn}: create_doc "{fname}" ({("ok" if ok_d else path_or_err)})')
+                    if ok_d:
+                        last_summary = f'Created Word document "{fname}" on your Desktop.'
+                        if on_step:
+                            on_step(f'Created Word doc "{fname}"' + ("" if live else " (dry-run)"), "done", time.perf_counter() - t_d)
+                        saw_done = True
+                    elif on_step:
+                        on_step(f"Doc error: {path_or_err[:36]}", "error", time.perf_counter() - t_d)
+                    return True
+                if kind == "create_excel":
+                    if acted:
+                        return True
+                    x_title, x_rows = val
+                    t_x = time.perf_counter()
+                    if live:
+                        ok_x, path_or_err, fname = await asyncio.to_thread(create_excel_spreadsheet, x_title, x_rows, open_after=True)
+                    else:
+                        ok_x, path_or_err, fname = True, f"Desktop/{x_title}.xlsx", f"{x_title}.xlsx"
+                    acted = True
+                    last_verb = "create_excel"
+                    turn_cmds.append(f'create_excel "{x_title}"')
+                    history.append(f'Turn {turn}: create_excel "{fname}" ({("ok" if ok_x else path_or_err)})')
+                    if ok_x:
+                        last_summary = f'Created Excel spreadsheet "{fname}" on your Desktop.'
+                        if on_step:
+                            on_step(f'Created Excel "{fname}"' + ("" if live else " (dry-run)"), "done", time.perf_counter() - t_x)
+                        saw_done = True
+                    elif on_step:
+                        on_step(f"Excel error: {path_or_err[:36]}", "error", time.perf_counter() - t_x)
+                    return True
+                if kind == "add_calendar":
+                    if acted:
+                        return True
+                    c_title, c_start, c_mins, c_det = val
+                    t_c = time.perf_counter()
+                    if live:
+                        ok_c, path_or_err, lbl = await asyncio.to_thread(add_calendar_event, c_title, c_start, c_mins, c_det, open_after=True)
+                    else:
+                        ok_c, path_or_err, lbl = True, "(dry-run)", f"{c_title} ({c_start})"
+                    acted = True
+                    last_verb = "add_calendar"
+                    turn_cmds.append(f'add_calendar "{c_title}"')
+                    history.append(f'Turn {turn}: add_calendar "{lbl}" ({("ok" if ok_c else path_or_err)})')
+                    if ok_c:
+                        last_summary = f'Scheduled "{lbl}" in your calendar.'
+                        if on_step:
+                            on_step(f'Added event "{lbl[:32]}"' + ("" if live else " (dry-run)"), "done", time.perf_counter() - t_c)
+                        saw_done = True
+                    elif on_step:
+                        on_step(f"Calendar error: {path_or_err[:36]}", "error", time.perf_counter() - t_c)
+                    return True
                 if kind == "wait":
                     ms = int(val)
                     await asyncio.sleep(ms / 1000.0 if live else min(0.12, ms / 1000.0))
@@ -878,19 +963,27 @@ class FastOllamaPlanner:
                 duplicate_blocked.append(cmd.raw)
                 return False
 
-            # Allow safe same-window keyboard sequences (`press f`, `press k`, `repeat 12 press l`) or `type`+`return` in 1 turn!
+            # Allow natural atomic chains in 1 turn:
+            # 1. `click`/`press #N`/`ctrl+l` -> `type "..."` -> `press return` (focus input + type + submit!)
+            # 2. Same-window keyboard shortcut sequences (`press f`, `press k`, `repeat 12 press l`)
+            # Still stop before speculative actions after `open` or `focus` or a 2nd unrelated `click`!
             if acted and cmd.verb != "say":
                 is_submit_enter = (
                     last_verb in ("type", "el_type")
                     and cmd.verb == "press"
                     and cmd.args.get("keys") == ["return"]
                 )
+                is_type_after_focus = (
+                    last_verb in ("click", "el_press", "el_focus", "press")
+                    and cmd.verb == "type"
+                    and len(turn_cmds) < 3
+                )
                 is_safe_key_chain = (
                     last_verb == "press"
                     and cmd.verb == "press"
                     and len(turn_cmds) < 4
                 )
-                if not (is_submit_enter or is_safe_key_chain):
+                if not (is_submit_enter or is_type_after_focus or is_safe_key_chain):
                     return True
 
             v = await gate.check(cmd, frame)
@@ -900,6 +993,7 @@ class FastOllamaPlanner:
                 return True
 
             res = await executor.execute(cmd, frame)
+            last_had_error = bool(res.error)
             turn_cmds.append(cmd.raw)
             history.append(f"Turn {turn}: {cmd.raw} ({'err: ' + res.error if res.error else 'ok'})")
             if not res.error:
@@ -995,6 +1089,7 @@ class FastOllamaPlanner:
             "saw_done": saw_done,
             "saw_say_only": saw_say_only,
             "acted": acted,
+            "had_error": last_had_error,
             "need_vision": need_vision,
             "retarget_hwnd": retarget_hwnd,
             "last_summary": last_summary,
@@ -1024,7 +1119,7 @@ class FastOllamaPlanner:
         """Run an adaptive human-aware loop: 1-step fast lane for simple tasks, Plan-and-Execute for complex ones."""
         client = await self._http()
         complex_mode = (not guide) and is_complex_task(task_text)
-        turn_limit = max_turns if max_turns is not None else (10 if complex_mode else 4)
+        turn_limit = max_turns if max_turns is not None else (12 if complex_mode else 6)
         vision_edge = min(max_edge, 512)
         live = bool(getattr(executor, "live", True))
         lang_hint = _language_hint(language)
@@ -1142,7 +1237,7 @@ class FastOllamaPlanner:
             open_wins = await asyncio.to_thread(list_open_windows, 6) if complex_mode else []
 
             def _build_ctx(ui_limit: int, include_turn: bool = False) -> str:
-                parts: list[str] = []
+                parts: list[str] = [f"Now: {datetime.now().strftime('%Y-%m-%d %H:%M (%A)')}"]
                 if language not in ("", "en"):
                     parts.append(lang_hint)
                 if screen_ctx is not None:
@@ -1176,13 +1271,13 @@ class FastOllamaPlanner:
 
             outcome: dict[str, Any] | None = None
 
-            # --- STAGE 1: Ultra-Fast Text-Only UIA Pass (~0.4-1.1s, ZERO vision encoding!) ---
+            # --- STAGE 1: Ultra-Fast Text-Only UIA Pass (~0.4-1.2s, ZERO vision encoding!) ---
             if not use_vision_this_turn and table is not None and len(table) > 0:
                 outcome = await self._stream_turn(
                     client=client,
                     model=model,
                     sys_prompt=UIA_SYSTEM_PROMPT,
-                    user_prompt=_build_ctx(ui_limit=36),
+                    user_prompt=_build_ctx(ui_limit=48),
                     b64_img=None,
                     stage="uia_text",
                     turn=turn,
@@ -1268,8 +1363,14 @@ class FastOllamaPlanner:
                 _trace(f"=== END done summary={last_summary!r} ===")
                 return "done", last_summary or "Done"
 
-            # Simple 1-step open/search commands are ALREADY complete after Turn 1 — don't waste Turn 2!
-            if not complex_mode and turn == 1 and turn_cmds and turn_cmds[0].startswith(("open ", "youtube_search ", "web_search ")):
+            # Simple 1-step open/search commands are ALREADY complete after Turn 1 (ONLY if they succeeded without error!)
+            if (
+                not complex_mode
+                and turn == 1
+                and not outcome.get("had_error")
+                and turn_cmds
+                and turn_cmds[0].startswith(("open ", "youtube_search ", "web_search "))
+            ):
                 summary_done = last_summary or f"Done: {turn_cmds[0]}"
                 _trace(f"=== END simple_done summary={summary_done!r} ===")
                 return "done", summary_done

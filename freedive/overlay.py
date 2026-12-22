@@ -11,17 +11,18 @@ from .win_helpers import exclude_from_capture, get_cursor_pos, get_work_area, ma
 
 TRANS_KEY = "#010101"
 
-CORAL = "#F06A3E"
-CORAL_LIGHT = "#FF9873"
+# All-Green FreeDive Theme (no orange/coral!)
+CORAL = "#22C55E"       # Primary vibrant emerald accent (kept alias name for imports)
+CORAL_LIGHT = "#86EFAC" # Bright mint highlight
 GREEN = "#22C55E"
 GREEN_LIGHT = "#86EFAC"
 AMBER = "#F5B731"
-ROSE = "#E84C65"
+ROSE = "#F43F5E"
 EMERALD = "#34D399"
-PILL_BG = "#18191D"
-PILL_BORDER = "#2F323C"
-TEXT_PRIMARY = "#F3F4F6"
-TEXT_MUTED = "#9CA3AF"
+PILL_BG = "#111614"
+PILL_BORDER = "#1F3328"
+TEXT_PRIMARY = "#F0FDF4"
+TEXT_MUTED = "#86A896"
 
 
 def _rounded_rect(canvas: tk.Canvas, x1, y1, x2, y2, r, **kwargs) -> int:

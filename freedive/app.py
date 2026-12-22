@@ -52,18 +52,18 @@ from .win_helpers import (
     set_windows_autostart,
 )
 
-BG_MAIN = "#18191D"
-BG_CARD = "#111215"
-BG_FIELD = "#141519"
-BG_SEGMENT = "#111215"
-BG_SEGMENT_ACTIVE = "#23252C"
-BORDER = "#2A2D35"
+BG_MAIN = "#0D1210"
+BG_CARD = "#111815"
+BG_FIELD = "#131C18"
+BG_SEGMENT = "#0B100E"
+BG_SEGMENT_ACTIVE = "#1A2E24"
+BORDER = "#1F352A"
 
 MODE_DESC = {
-    "background": "Uses FreeDive's own coral cursor via UI Automation. Your mouse never moves.",
-    "drive": "Uses your real mouse and keyboard (for apps that ignore Background).",
-    "guide": "Explains, points and draws on screen. Never clicks or types.",
-    "dry-run": "Plans steps and shows the coral companion at targets. Clicks nothing.",
+    "background": "Stealth co-pilot: acts with FreeDive's green cursor via UI Automation while your mouse stays yours.",
+    "drive": "Hands-on mode: takes direct mouse & keyboard control for apps that ignore Background.",
+    "guide": "Co-pilot laser pointer: highlights, circles, and explains on screen without clicking.",
+    "dry-run": "Simulation mode: plans and previews every step with zero clicks.",
 }
 
 
@@ -261,7 +261,7 @@ class FreeDiveDesktopApp:
             width=26,
         )
         self.ask_entry.pack(side="left", fill="x", expand=True)
-        self._placeholder = "Ask FreeDive to do something"
+        self._placeholder = "Tell FreeDive what we're doing…"
         self._has_placeholder = True
         self.ask_entry.insert(0, self._placeholder)
         self.ask_entry.configure(fg=TEXT_MUTED)
@@ -358,7 +358,7 @@ class FreeDiveDesktopApp:
 
         self.task_title_lbl = tk.Label(
             now_hdr,
-            text="Ready — hold Ctrl+Space and speak",
+            text="Online & locked in — speak anytime",
             fg=TEXT_PRIMARY,
             bg=BG_CARD,
             font=("Segoe UI Semibold", 10),
@@ -387,7 +387,7 @@ class FreeDiveDesktopApp:
         self.thought_lbl = tk.Label(
             self.now_card,
             text="",
-            fg="#A5B4FC",
+            fg="#86EFAC",
             bg=BG_CARD,
             font=("Segoe UI Italic", 8),
             anchor="w",
@@ -549,8 +549,8 @@ class FreeDiveDesktopApp:
             btn_row,
             text="Save Settings",
             bg=CORAL,
-            fg="#FFFFFF",
-            activebackground="#D9572E",
+            fg="#052E16",
+            activebackground="#16A34A",
             activeforeground="#FFFFFF",
             relief="flat",
             padx=12,
@@ -579,10 +579,9 @@ class FreeDiveDesktopApp:
         c = self.mic_btn
         c.delete("all")
         ring = "#FFFFFF" if listening else CORAL
-        fill = CORAL if listening else "#241916"
+        fill = CORAL if listening else "#12261C"
         c.create_oval(2, 2, 30, 30, fill=fill, outline=ring, width=1.6)
-        # Minimal mic glyph
-        fg = "#FFFFFF" if listening else CORAL
+        fg = "#052E16" if listening else CORAL
         c.create_oval(13, 8, 19, 17, fill=fg, outline="")
         c.create_arc(10, 12, 22, 22, start=180, extent=180, style="arc", outline=fg, width=1.6)
         c.create_line(16, 22, 16, 25, fill=fg, width=1.6)
@@ -727,9 +726,9 @@ class FreeDiveDesktopApp:
     def _refresh_live_pill(self) -> None:
         on = bool(self.settings.always_on_mic and self.vad.running)
         if on:
-            self.live_pill.configure(text="🎙 Live ON", fg="#FFFFFF", bg=CORAL)
+            self.live_pill.configure(text="🎙 Live ON", fg="#052E16", bg=CORAL)
         else:
-            self.live_pill.configure(text="🎙 Live", fg=TEXT_MUTED, bg="#23252C")
+            self.live_pill.configure(text="🎙 Live", fg=TEXT_MUTED, bg="#16241D")
 
     def _toggle_always_on(self) -> None:
         self._apply_always_on(not self.settings.always_on_mic, persist=True)
@@ -1009,7 +1008,7 @@ class FreeDiveDesktopApp:
         def _u():
             if ok:
                 self._set_header_status("Waiting for you", AMBER)
-                self.task_title_lbl.configure(text=f"Ready — hold {self._hotkey_label()} and speak")
+                self.task_title_lbl.configure(text=f"Online — speak anytime or hold {self._hotkey_label()}")
             else:
                 self._set_header_status("Voice check needed", ROSE)
                 self._add_step_row(f"STT ({spec}): {err}", "error")

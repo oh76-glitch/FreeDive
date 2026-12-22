@@ -15,13 +15,12 @@ Vision encoders on local GPUs typically spend 5–25 seconds just encoding a scr
 
 ## Features
 
-- **Always-On Hands-Free AI Assistant (`🎙 Live`):** Toggle hands-free adaptive Voice Activity Detection right from the header (with optional `"FreeDive"` wake word and automatic TTS echo-suppression so it never hears itself), plus optional Windows Auto-Start.
-- **Continuous Screen Monitoring (`Watch`):** Tell FreeDive *"Watch my screen and tell me when the download finishes"* or *"Keep watching and click Skip Ad whenever it pops up"*. Uses 0.4ms 16×16 perceptual screen-diff gating (0% GPU while static) + live UIA/Vision verification and passive window-activity tracking.
-- **Smart Navigation & Live Feedback:** Direct `youtube_search`, `web_search`, `scroll_find`, browser `back`/`forward`/`refresh`/`new_tab`, live `💭 Thought` display, spoken + toast completion summaries, and cross-request short-term memory.
+- **All-Green Co-Pilot Theme & Personality:** Crisp emerald-green dark UI, floating green companion orb, matching tray/desktop icon, and a sharp, natural JARVIS/Skydive-style voice personality.
+- **Native Word, Excel & Calendar Creation:** Drafts formatted Microsoft Word (`.docx`) files, builds Excel (`.xlsx`) spreadsheets with live formulas (`=SUM(...)`), and schedules `.ics` + pre-filled Google Calendar events in Chrome in a single step.
+- **Zero-Hardcode Autonomous Windows App & File Discovery:** Dynamically indexes your PC's Start Menu, `Get-StartApps`, Registry `App Paths`, `Program Files`, and Desktop/Documents/Downloads files.
+- **Live Screen-Context Awareness:** Reads your active window, current URL/local file, open browser tabs, and visible screen text in ~0.4s before acting—plus deep Chrome Shadow-DOM settings & dropdown automation.
+- **Always-On Hands-Free AI Assistant (`🎙 Live`) & Continuous Screen Monitor (`Watch`):** Adaptive VAD with TTS echo-suppression, 0.4ms 16×16 perceptual screen-diff watch rules, and safe `run_ps` + `repeat N press KEY` Skydive-style OS tools.
 - **1-Click Language Selector (`🌐 EN / AR / Auto / 13 languages`):** Instant 0ms Whisper STT switching + cross-language AI planner hints.
-- **Background Mode (Own Cursor):** Clicks, types, and scrolls via Windows UI Automation (`InvokePattern`, `ValuePattern`, `SendInput`, plus ~25ms atomic click-and-restore for Chromium) without hijacking your physical mouse.
-- **4 Operating Modes:** `Background` | `Drive` | `Guide` (draws arrows/circles/highlights without clicking) | `Dry-run`.
-- **Capture-Excluded Overlays & Multi-Monitor Ready:** Uses `WDA_EXCLUDEFROMCAPTURE` and automatically targets whichever monitor holds your active window.
 
 ## Quick Start (Windows 10/11)
 

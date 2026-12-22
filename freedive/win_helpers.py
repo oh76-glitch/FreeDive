@@ -259,12 +259,12 @@ def open_target(raw: str) -> tuple[bool, str, str]:
 
     low = target.lower()
 
-    # 1. Explicit web / mailto links
-    if low.startswith(("https://", "http://", "mailto:")):
+    # 1. Explicit web / Chrome internal / Windows settings / mailto links
+    if low.startswith(("https://", "http://", "chrome://", "mailto:", "ms-settings:")):
         try:
-            if low.startswith("mailto:"):
+            if low.startswith(("mailto:", "ms-settings:")):
                 os.startfile(target)
-                return True, "draft", target
+                return True, "app" if low.startswith("ms-settings:") else "draft", target
             open_url_in_chrome(target)
             return True, "url", target
         except Exception as exc:

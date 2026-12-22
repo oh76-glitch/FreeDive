@@ -81,7 +81,21 @@ _ROLE_MAP = {
 }
 
 _ACTIONABLE_TYPES = set(_ROLE_MAP.keys())
-_NOISE_NAMES = frozenset({"close this view", "unnamed group - closed", "tab groups", "menu containing hidden bookmarks"})
+_NOISE_NAMES = frozenset({
+    "close this view",
+    "unnamed group - closed",
+    "tab groups",
+    "menu containing hidden bookmarks",
+    "minimize",
+    "maximize",
+    "restore",
+    "search tabs",
+    "view site information",
+    "bookmark this tab",
+    "show side panel",
+    "extensions",
+    "you",
+})
 
 
 def _is_noisy_element(name: str) -> bool:
@@ -424,7 +438,7 @@ def snapshot_elements_with_context(
 
         def walk(ctrl, depth: int = 0) -> None:
             nonlocal next_n
-            if depth > 18 or (time.perf_counter() - t0) > budget_s:
+            if depth > 36 or (time.perf_counter() - t0) > budget_s:
                 return
             try:
                 ct = ctrl.ControlTypeName
@@ -548,6 +562,11 @@ def act_on_element(info: UIElementInfo, verb: str, text: str = "", press_enter: 
                 return bg_click_point(cx, cy)
 
         if verb == "el_press":
+            # For dropdowns, radio buttons, checkboxes, and menu items (especially Chrome Shadow DOM settings),
+            # atomic click-and-restore (~25ms) is far more reliable than UIA Invoke/Expand which Chromium often ignores!
+            if info.role in ("combobox", "radio", "checkbox", "menuitem"):
+                cx, cy = info.center
+                return atomic_click_and_restore(cx, cy, button="left", double=False)
             ok, how = _invoke_control(ctrl)
             if ok:
                 return True, how
@@ -569,15 +588,31 @@ def act_on_element(info: UIElementInfo, verb: str, text: str = "", press_enter: 
                 pass
             if set_ok:
                 if press_enter:
-                    time.sleep(0.04)
-                    user32.PostMessageW(info.hwnd, WM_KEYDOWN, VK_RETURN, 0)
-                    time.sleep(0.02)
-                    user32.PostMessageW(info.hwnd, WM_KEYUP, VK_RETURN, 0)
+                    time.sleep(0.05)
+                    try:
+                        b = _send_backend()
+                        b.post(OSEvent("key_down", key="return"))
+                        time.sleep(0.02)
+                        b.post(OSEvent("key_up", key="return"))
+                    except Exception:
+                        user32.PostMessageW(info.hwnd, WM_KEYDOWN, VK_RETURN, 0)
+                        time.sleep(0.02)
+                        user32.PostMessageW(info.hwnd, WM_KEYUP, VK_RETURN, 0)
                 return True, "value_pattern"
             cx, cy = info.center
-            _post_click_hwnd(info.hwnd, int(cx), int(cy))
-            time.sleep(0.04)
-            return bg_type_hwnd(info.hwnd, text, press_enter=press_enter), "postmessage"
+            atomic_click_and_restore(cx, cy, button="left", double=False)
+            time.sleep(0.05)
+            try:
+                b = _send_backend()
+                b.post(OSEvent("type_text", text=text))
+                if press_enter:
+                    time.sleep(0.04)
+                    b.post(OSEvent("key_down", key="return"))
+                    time.sleep(0.02)
+                    b.post(OSEvent("key_up", key="return"))
+                return True, "atomic_type"
+            except Exception:
+                return bg_type_hwnd(info.hwnd, text, press_enter=press_enter), "postmessage"
 
     return False, f"unsupported verb {verb}"
 

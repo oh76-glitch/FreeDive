@@ -886,8 +886,8 @@ class FreeDiveEngine:
                         disp_y=disp.y,
                         disp_w=disp.width_pt,
                         disp_h=disp.height_pt,
-                        limit=36,
-                        budget_s=0.42,
+                        limit=48,
+                        budget_s=0.55,
                     )
                     win_title = ctx.window_title
                     win_hwnd = 0
