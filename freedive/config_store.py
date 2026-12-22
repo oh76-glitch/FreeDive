@@ -96,7 +96,7 @@ class AppSettings:
     mode: str = "background"  # background | drive | guide | dry-run
     hotkey: str = "ctrl+space"
     speak_replies: bool = True
-    show_companion: bool = True
+    show_companion: bool = False
     confirmations: bool = False
     max_edge: int = 512
     api_keys: dict[str, str] = field(default_factory=dict)
