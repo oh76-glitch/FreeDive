@@ -96,20 +96,8 @@ def _trace(msg: str) -> None:
         pass
 
 
-def _language_hint(code: str) -> str:
-    c = (code or "auto").strip().lower()
-    if c in ("", "auto"):
-        return (
-            "Language: auto (user may speak English, Arabic, or another language). "
-            "Translate intent to matching Windows/browser UI labels and reply in the user's language."
-        )
-    if c == "en":
-        return "Language: English (en)."
-    name = LANGUAGE_NAMES.get(c, c.upper())
-    return (
-        f"Language: {name} ({c}). User commands may be in {name} or mixed {name}+English while Windows/browser UI "
-        f"labels are often in English. Translate intent to the matching UI controls, and write say \"...\" replies in {name}."
-    )
+def _language_hint(_code: str = "en") -> str:
+    return ""
 
 
 def _hwnd_title(hwnd: int) -> str:
@@ -148,17 +136,12 @@ _COMPLEX_KEYWORD_RE = re.compile(
     r"make\s+(?:the\s+)?default|set\s+.+\s+as\s+default|default\s+search\s+engine|configure)\b",
     re.I,
 )
-_AR_MULTI_RE = re.compile(
-    r"(?:ثم|وبعدين|بعدين|بعدها|واكتب|واحفظ|وابحث|وشغل|وافتح|واقفل|وانسخ)"
-)
-
-
 def is_complex_task(task_text: str) -> bool:
     """Return True when a request requires multi-step planning instead of a single 1-shot shortcut."""
     t = (task_text or "").strip()
     if not t:
         return False
-    if _SEQ_RE.search(t) or _COMPLEX_KEYWORD_RE.search(t) or _AR_MULTI_RE.search(t):
+    if _SEQ_RE.search(t) or _COMPLEX_KEYWORD_RE.search(t):
         return True
     if ";" in t or ("," in t and len(t.split()) >= 7):
         verbs = set(m.group(0).lower() for m in _ACTION_VERB_RE.finditer(t))
@@ -1275,14 +1258,13 @@ class FastOllamaPlanner:
         client = await self._http()
         complex_mode = (not guide) and is_complex_task(task_text)
         turn_limit = max_turns if max_turns is not None else (12 if complex_mode else 6)
-        vision_edge = min(max_edge, 512)
+        vision_edge = min(max_edge, 448)
         live = bool(getattr(executor, "live", True))
-        lang_hint = _language_hint(language)
 
         if _is_own_window(target_hwnd):
             target_hwnd = 0
 
-        _trace(f"=== START model={model} lang={language} complex={complex_mode} live={live} task={task_text!r} ===")
+        _trace(f"=== START model={model} lang=en complex={complex_mode} live={live} task={task_text!r} ===")
 
         history: list[str] = []
         notes: list[str] = []
@@ -1393,8 +1375,6 @@ class FastOllamaPlanner:
 
             def _build_ctx(ui_limit: int, include_turn: bool = False) -> str:
                 parts: list[str] = [f"Now: {datetime.now().strftime('%Y-%m-%d %H:%M (%A)')}"]
-                if language not in ("", "en"):
-                    parts.append(lang_hint)
                 if screen_ctx is not None:
                     sc_txt = screen_ctx.format_compact()
                     if sc_txt:

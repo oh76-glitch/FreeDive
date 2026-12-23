@@ -494,31 +494,65 @@ class FreeDiveEngine:
                     )
                 except Exception as exc:
                     self.on_log(f"Ollama warmup note: {exc}")
+                # Start lightweight 25-min background GPU keep-alive so 8B never unloads while FreeDive is open!
+                threading.Thread(target=self._ollama_keepalive_loop, daemon=True, name="freedive-gpu-keepalive").start()
             else:
                 self.on_log("Ollama is not running on 127.0.0.1:11434.")
-        # 2. Preload local speech model so first Ctrl+Space is instant!
+        # 2. Preload local English speech model so first voice command is instant!
         spec = self.settings.stt
         try:
             stt = self._get_or_load_stt(spec)
-            # Trigger lazy ONNX session load once
             if hasattr(stt, "_load"):
                 stt._load()
             self.on_stt_ready(spec, True, "")
         except Exception as exc:
             self.on_stt_ready(spec, False, str(exc))
 
-    def set_language(self, lang_code: str) -> None:
-        """Immediately switch active language for cached Whisper STT and AI planner (0ms, no reload)."""
-        code = (lang_code or "auto").strip().lower()
-        self.settings.stt_language = code
-        hint = "" if code in ("", "auto") else code
+    def _ollama_keepalive_loop(self) -> None:
+        import httpx
+
+        while True:
+            time.sleep(25 * 60)
+            if not self.settings.provider.startswith("ollama:"):
+                continue
+            model_name = self.settings.provider.split(":", 1)[1].strip()
+            try:
+                httpx.post(
+                    "http://127.0.0.1:11434/api/chat",
+                    json={"model": model_name, "messages": [], "keep_alive": "60m"},
+                    timeout=15.0,
+                )
+            except Exception:
+                pass
+
+    def set_language(self, _lang_code: str = "en") -> None:
+        """Enforce English-only mode on cached Whisper STT for maximum speed & accuracy."""
+        self.settings.stt_language = "en"
         with self._stt_lock:
             for stt in self._stt_cache.values():
                 if hasattr(stt, "language_hint"):
-                    stt.language_hint = hint
+                    stt.language_hint = "en"
 
     def _get_or_load_stt(self, spec: str):
-        hint = "" if self.settings.stt_language in ("", "auto") else self.settings.stt_language
+        hint = "en"
+        self.settings.stt_language = "en"
+        os.environ["FREEFALL_SPEECH_LANGUAGE"] = "en"
+        # Upstream freefall leaves Whisper's `languages` tuple empty (), which drops
+        # `language_hint="en"` and forces slow auto-detection (causing Arabic/Russian/Welsh slips).
+        # Pinning `languages=("en",)` makes onnx-asr WhisperHf skip language detection
+        # and hard-lock the `<|en|>` decoder token — faster AND strictly English!
+        try:
+            from dataclasses import replace as _dc_replace
+            from freefall.audio import local_speech as _ls
+
+            for _wkey in ("whisper:small", "whisper:turbo"):
+                _m = _ls.MODELS.get(_wkey)
+                if _m is not None and _m.languages != ("en",):
+                    _ls.MODELS[_wkey] = _dc_replace(_m, languages=("en",))
+            if getattr(_ls, "_model", None) is not None and str(getattr(_ls._model, "spec", "")).startswith("whisper:"):
+                _ls._model.options = {"language": "en"}
+        except Exception:
+            pass
         with self._stt_lock:
             if spec in self._stt_cache:
                 stt = self._stt_cache[spec]
@@ -539,6 +573,50 @@ class FreeDiveEngine:
                 stt.language_hint = hint
             self._stt_cache[spec] = stt
             return stt
+
+    @staticmethod
+    def filter_english_transcript(raw_text: str) -> str:
+        """Clean Whisper output and drop non-Latin scripts or pure silence hallucinations."""
+        import re as _re
+
+        text = clean_transcript(raw_text).lstrip("-•*—– \"'\t").strip()
+        if not text:
+            return ""
+        letters = [ch for ch in text if ch.isalpha()]
+        ascii_letters = [ch for ch in letters if "a" <= ch.lower() <= "z"]
+        if letters and (len(ascii_letters) / len(letters)) < 0.75:
+            return ""
+        norm = _re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
+        if len(norm) < 2 or norm in {
+            "you",
+            "thank you",
+            "thanks",
+            "thanks for watching",
+            "thank you for watching",
+            "please subscribe",
+            "subscribe",
+            "bye",
+            "bye bye",
+            "goodbye",
+            "okay",
+            "ok",
+            "yeah",
+            "yes",
+            "no",
+            "um",
+            "uh",
+            "hmm",
+            "huh",
+            "oh",
+            "ah",
+            "so",
+            "the",
+            "and",
+            "i",
+            "a",
+        }:
+            return ""
+        return text
 
     def transcribe_async(self, pcm: bytes, rate: int, callback: Callable[[str, str | None], None]) -> None:
         """Transcribe recorded PCM16 audio on the background loop and invoke callback(text, error)."""
@@ -561,7 +639,7 @@ class FreeDiveEngine:
             try:
                 stt = await asyncio.to_thread(self._get_or_load_stt, self.settings.stt)
                 raw = await stt.transcribe(pcm, rate)
-                text = clean_transcript(raw)
+                text = self.filter_english_transcript(raw)
                 callback(text, None)
             except Exception as exc:
                 callback("", str(exc))
@@ -595,6 +673,30 @@ class FreeDiveEngine:
         async with self._run_lock:
             await self._run_task_async(task_text, target_hwnd=target_hwnd)
 
+    @staticmethod
+    def normalize_english_intent(task_text: str) -> str:
+        """Normalize English casual speech & common Whisper phonetic slips (zero latency)."""
+        import re as _re
+
+        norm_task = task_text.strip().lstrip("-•*—– \"'\t").strip()
+        for pat, rep in [
+            (r"\bgogill\.com\b", "google.com"),
+            (r"\bgogill\b", "Google"),
+            (r"\bgoogle\s+(?:crone|crown|cran)\b", "Google Chrome"),
+            (r"\banti[\s\-]+gravity\b", "Antigravity"),
+            (r"\byou\s+tube\b", "YouTube"),
+            (r"\bnote\s+pad\b", "Notepad"),
+            (r"\bmicrosoft\s+world\b", "Microsoft Word"),
+            (r"\blisterface\b", "MrBeast"),
+            (r"\bmister\s+beast\b", "MrBeast"),
+            (r"\b(?:3\s*dive|tree\s*dive|free\s*dive)\b", "FreeDive"),
+            (r"\bopen\s+(?:a\s+)?new\s+job\b", "open a new tab"),
+            (r"\bset\s+of\s+your\s+home\b", "instead of Yahoo"),
+            (r"\bsomewhere\s+about\b", "summary about"),
+        ]:
+            norm_task = _re.sub(pat, rep, norm_task, flags=_re.I)
+        return norm_task
+
     async def _run_task_async(self, task_text: str, target_hwnd: int = 0) -> None:
         self._busy = True
         self.settings.apply_env()
@@ -606,25 +708,10 @@ class FreeDiveEngine:
         self.on_state("thinking", "Finding target…")
         self.on_log(f"Starting ({mode}): {task_text}")
 
-        # Normalize common casual speech prefixes & Whisper phonetic slips (zero latency!)
+        # Normalize English casual speech & common Whisper phonetic slips (zero latency!)
         import re as _re
 
-        norm_task = task_text.strip().lstrip("-•*—– \"'\t").strip()
-        for pat, rep in [
-            (r"\bgogill\.com\b", "google.com"),
-            (r"\bgogill\b", "Google"),
-            (r"\banti[\s\-]+gravity\b", "Antigravity"),
-            (r"\byou\s+tube\b", "YouTube"),
-            (r"\bnote\s+pad\b", "Notepad"),
-            (r"\bmicrosoft\s+world\b", "Microsoft Word"),
-            (r"\blisterface\b", "MrBeast"),
-            (r"\bmister\s+beast\b", "MrBeast"),
-            (r"^(?:أفتح|افتح)\s+(?:جوجل|قوقل)\s+(?:كران|كروم)$", "open Google Chrome"),
-            (r"^(?:أفتح|افتح)\s+(?:يوتيوب|اليوتيوب)$", "open YouTube"),
-            (r"^(?:أفتح|افتح)\s+(?:جوجل|قوقل)$", "open Google"),
-            (r"^(?:أفتح|افتح)\s+(?:وورد|مايكروسوفت\s+وورد|الورد)$", "open Microsoft Word"),
-        ]:
-            norm_task = _re.sub(pat, rep, norm_task, flags=_re.I)
+        norm_task = self.normalize_english_intent(task_text)
 
         # Strip casual conversational fillers for Tier 0 single-action matching
         clean_cmd = _re.sub(
@@ -837,6 +924,32 @@ class FreeDiveEngine:
         # Skipped for multi-step complex tasks so they run the full Plan-and-Execute loop instead of stopping after step 1.
         complex_task = (not guide) and is_complex_task(norm_task)
         if not guide and not complex_task:
+            # 0a0. Instant browser/window navigation hotkeys (0.05s, zero LLM & zero app scan!)
+            _INSTANT_HOTKEYS = [
+                (r"^(?:open\s+(?:a\s+)?)?new\s+tab$", ("ctrl", "t"), "Opened a new tab."),
+                (r"^close\s+(?:this\s+|the\s+|current\s+)?tab$", ("ctrl", "w"), "Closed the tab."),
+                (r"^reopen\s+(?:the\s+)?(?:last\s+|closed\s+)?tab$", ("ctrl", "shift", "t"), "Reopened the closed tab."),
+                (r"^(?:refresh|reload)(?:\s+(?:the\s+|this\s+)?page)?$", ("ctrl", "r"), "Refreshed the page."),
+                (r"^go\s+back(?:\s+a\s+page)?$", ("alt", "left"), "Went back."),
+                (r"^go\s+forward(?:\s+a\s+page)?$", ("alt", "right"), "Went forward."),
+            ]
+            for _hk_pat, _hk_keys, _hk_msg in _INSTANT_HOTKEYS:
+                if _re.match(_hk_pat, clean_cmd, _re.I):
+                    if live:
+                        if target_hwnd:
+                            focus_hwnd(target_hwnd)
+                            await asyncio.sleep(0.05)
+                        exec_backend = make_input_backend(True)
+                        exec_backend.press(list(_hk_keys))
+                    self._record_recent(norm_task, _hk_msg)
+                    self.on_step(_hk_msg if live else f"{_hk_msg} (dry-run)", "done", 0.05)
+                    if live:
+                        self.on_say(_hk_msg)
+                    self.on_state("done", "Done")
+                    self.on_task_done("done", _hk_msg)
+                    self._busy = False
+                    return
+
             # 0a. Instant single app/site open: "Google Chrome", "open Epic Games", "start Antigravity", "google.com"
             m_open = _re.match(r"^(?:(?:open|launch|start|run|go\s+to|visit)(?:\s+up)?\s+)?(.+)$", clean_cmd, _re.I)
             cand = (m_open.group(1).strip() if m_open else "").strip("\"'")

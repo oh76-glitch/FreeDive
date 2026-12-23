@@ -22,8 +22,8 @@ PROVIDER_PRESETS = [
 ]
 
 STT_PRESETS = [
-    ("Whisper Small (Fast, 99 langs, Local)", "whisper:small"),
-    ("Whisper Turbo (High accuracy, Local)", "whisper:turbo"),
+    ("Whisper Small (Fast, English-locked, Local)", "whisper:small"),
+    ("Whisper Turbo (High accuracy, English-locked, Local)", "whisper:turbo"),
     ("OpenAI Transcribe (Needs OPENAI_API_KEY)", "openai:gpt-4o-mini-transcribe"),
 ]
 
@@ -35,48 +35,19 @@ HOTKEY_PRESETS = [
 
 LANGUAGE_PRESETS = [
     ("English (en)", "en"),
-    ("العربية — Arabic (ar)", "ar"),
-    ("Auto-detect (99 languages)", "auto"),
-    ("Français — French (fr)", "fr"),
-    ("Español — Spanish (es)", "es"),
-    ("Deutsch — German (de)", "de"),
-    ("Türkçe — Turkish (tr)", "tr"),
-    ("Русский — Russian (ru)", "ru"),
-    ("Português — Portuguese (pt)", "pt"),
-    ("हिन्दी — Hindi (hi)", "hi"),
-    ("中文 — Chinese (zh)", "zh"),
-    ("日本語 — Japanese (ja)", "ja"),
-    ("한국어 — Korean (ko)", "ko"),
 ]
 
 LANGUAGE_NAMES: dict[str, str] = {
-    "auto": "Auto-detect",
     "en": "English",
-    "ar": "Arabic",
-    "fr": "French",
-    "es": "Spanish",
-    "de": "German",
-    "tr": "Turkish",
-    "ru": "Russian",
-    "pt": "Portuguese",
-    "hi": "Hindi",
-    "zh": "Chinese",
-    "ja": "Japanese",
-    "ko": "Korean",
 }
 
 
-def language_short(code: str) -> str:
-    c = (code or "auto").strip().lower()
-    return "AUTO" if c in ("", "auto") else c.upper()
+def language_short(_code: str = "en") -> str:
+    return "EN"
 
 
-def language_display(code: str) -> str:
-    c = (code or "auto").strip().lower()
-    for label, preset_code in LANGUAGE_PRESETS:
-        if preset_code == c:
-            return label
-    return c.upper()
+def language_display(_code: str = "en") -> str:
+    return "English (en)"
 
 KEY_ENV_MAP = {
     "openai": "OPENAI_API_KEY",
@@ -124,9 +95,11 @@ def load_settings() -> AppSettings:
             known = {f for f in AppSettings.__dataclass_fields__}
             filtered = {k: v for k, v in raw.items() if k in known}
             s = AppSettings(**filtered)
+            # Enforce English-only mode for maximum speech & AI accuracy
+            s.stt_language = "en"
             # Auto-upgrade the broken thinking-only tag to the fast non-thinking instruct variant
             if s.provider.strip() == "ollama:qwen3-vl:4b":
-                s.provider = "ollama:qwen3-vl:4b-instruct"
+                s.provider = "ollama:qwen3-vl:8b-instruct"
                 save_settings(s)
             s.apply_env()
             return s

@@ -84,13 +84,16 @@ class AutonomousAppFinder:
             (Path(r"C:\Users\Public\Desktop"), False),
         ]
         for root, recursive in shortcut_roots:
-            if not root.is_dir():
+            try:
+                if not root.is_dir():
+                    continue
+                pat = str(root / "**" / "*.lnk") if recursive else str(root / "*.lnk")
+                for lnk in glob.glob(pat, recursive=recursive):
+                    stem = Path(lnk).stem
+                    if not _NOISE_EXE_RE.search(stem):
+                        _add(stem, lnk, "lnk", 10)
+            except OSError:
                 continue
-            pat = str(root / "**" / "*.lnk") if recursive else str(root / "*.lnk")
-            for lnk in glob.glob(pat, recursive=recursive):
-                stem = Path(lnk).stem
-                if not _NOISE_EXE_RE.search(stem):
-                    _add(stem, lnk, "lnk", 10)
 
         # 2. Windows Start Apps (Get-StartApps -> shell:AppsFolder\AppID — covers ALL Office/UWP/Store/Win32 apps!)
         try:

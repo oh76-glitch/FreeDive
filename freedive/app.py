@@ -14,12 +14,9 @@ import pystray
 from .config_store import (
     HOTKEY_PRESETS,
     KEY_ENV_MAP,
-    LANGUAGE_PRESETS,
     PROVIDER_PRESETS,
     STT_PRESETS,
     AppSettings,
-    language_display,
-    language_short,
     load_settings,
     save_settings,
 )
@@ -182,46 +179,18 @@ class FreeDiveDesktopApp:
         title.bind("<Button-1>", self._start_drag)
         title.bind("<B1-Motion>", self._do_drag)
 
-        # Quick 1-click Language Selector Pill right on the main popover!
-        self.lang_pill = tk.Label(
-            hdr,
-            text=f"🌐 {language_short(self.settings.stt_language)} ▾",
-            fg=CORAL,
-            bg="#23252C",
-            font=("Segoe UI Semibold", 8),
-            padx=7,
-            pady=2,
-            cursor="hand2",
-        )
-        self.lang_pill.pack(side="left", padx=(8, 0))
-        self.lang_pill.bind("<Button-1>", self._open_lang_menu)
-
-        self._lang_menu = tk.Menu(
-            self.root,
-            tearoff=0,
-            bg=BG_CARD,
-            fg=TEXT_PRIMARY,
-            activebackground=CORAL,
-            activeforeground="#FFFFFF",
-            bd=1,
-            relief="flat",
-            font=("Segoe UI", 9),
-        )
-        for label, code in LANGUAGE_PRESETS:
-            self._lang_menu.add_command(label=label, command=lambda c=code: self._set_language(c))
-
-        # 1-click Always-On Hands-Free Live Mic Pill
+        # 1-click Always-On Hands-Free Live Mic Pill (English-only)
         self.live_pill = tk.Label(
             hdr,
             text="🎙 Live",
             fg=TEXT_MUTED,
-            bg="#23252C",
+            bg="#16241D",
             font=("Segoe UI Semibold", 8),
             padx=7,
             pady=2,
             cursor="hand2",
         )
-        self.live_pill.pack(side="left", padx=(6, 0))
+        self.live_pill.pack(side="left", padx=(8, 0))
         self.live_pill.bind("<Button-1>", lambda _e: self._toggle_always_on())
         self._refresh_live_pill()
 
@@ -486,27 +455,13 @@ class FreeDiveDesktopApp:
             style="Dark.TCombobox",
         ).pack(fill="x", pady=(2, 6))
 
-        # Language & Hotkey row
+        # Hotkey row (English-only optimized)
         row = tk.Frame(f, bg=BG_CARD)
         row.pack(fill="x", pady=(0, 6))
-        c1 = tk.Frame(row, bg=BG_CARD)
-        c1.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        tk.Label(c1, text="Voice & AI Language", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8)).pack(anchor="w")
-        self.lang_var = tk.StringVar(value=language_display(self.settings.stt_language))
-        ttk.Combobox(
-            c1,
-            textvariable=self.lang_var,
-            values=[lbl for lbl, _code in LANGUAGE_PRESETS],
-            state="readonly",
-            style="Dark.TCombobox",
-        ).pack(fill="x", pady=(2, 0))
-
-        c2 = tk.Frame(row, bg=BG_CARD)
-        c2.pack(side="left", fill="x", expand=True)
-        tk.Label(c2, text="Talk Shortcut", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8)).pack(anchor="w")
+        tk.Label(row, text="Talk Shortcut (English Only)", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8)).pack(anchor="w")
         self.hk_var = tk.StringVar(value=self.settings.hotkey)
         ttk.Combobox(
-            c2,
+            row,
             textvariable=self.hk_var,
             values=[val for _, val in HOTKEY_PRESETS],
             state="readonly",
@@ -634,32 +589,9 @@ class FreeDiveDesktopApp:
             )
         self.mode_desc_lbl.configure(text=MODE_DESC.get(self.settings.mode, ""))
 
-    def _open_lang_menu(self, event=None) -> None:
-        try:
-            x = self.lang_pill.winfo_rootx()
-            y = self.lang_pill.winfo_rooty() + self.lang_pill.winfo_height() + 2
-            self._lang_menu.tk_popup(x, y)
-        finally:
-            self._lang_menu.grab_release()
-
-    def _lang_code_from_display(self, val: str) -> str:
-        s = (val or "").strip()
-        for lbl, code in LANGUAGE_PRESETS:
-            if s == lbl or s.lower() == code:
-                return code
-        return "auto"
-
-    def _set_language(self, code: str) -> None:
-        self.engine.set_language(code)
-        save_settings(self.settings)
-        self.lang_var.set(language_display(code))
-        self.lang_pill.configure(text=f"🌐 {language_short(code)} ▾")
-        self._refresh_footer()
-        self._set_header_status(f"Lang: {language_short(code)}", EMERALD)
-
     def _refresh_footer(self) -> None:
         self.model_foot_lbl.configure(
-            text=f"{self.settings.provider}  ·  {self.settings.stt}  ·  {language_short(self.settings.stt_language)}"
+            text=f"{self.settings.provider}  ·  {self.settings.stt}  ·  EN"
         )
         self.hk_badge.configure(text=self._hotkey_label())
 
@@ -676,9 +608,8 @@ class FreeDiveDesktopApp:
         old_prov = self.settings.provider
         self.settings.provider = self.provider_var.get().strip() or "ollama:qwen3-vl:4b-instruct"
         self.settings.stt = self.stt_var.get().strip() or "whisper:small"
-        self.settings.stt_language = self._lang_code_from_display(self.lang_var.get())
-        self.engine.set_language(self.settings.stt_language)
-        self.lang_pill.configure(text=f"🌐 {language_short(self.settings.stt_language)} ▾")
+        self.settings.stt_language = "en"
+        self.engine.set_language("en")
         self.settings.hotkey = self.hk_var.get().strip() or "ctrl+space"
         self.settings.speak_replies = bool(self.speak_var.get())
         self.settings.show_companion = bool(self.companion_var.get())
@@ -775,8 +706,17 @@ class FreeDiveDesktopApp:
                 self._set_header_status("Always-On Ready", EMERALD)
             return
         clean = text.strip()
+        # Reject common Whisper ambient-noise hallucinations in hands-free mode
+        low_clean = re.sub(r"[^a-z0-9\s]", "", clean.lower()).strip()
+        if low_clean in (
+            "", "you", "thank you", "thanks for watching", "thanks for listening",
+            "subscribe", "bye", "okay", "ok", "um", "uh", "hmm", "music", "applause",
+        ) or len(low_clean) < 3:
+            if self.settings.always_on_mic:
+                self._set_header_status("Always-On Ready", EMERALD)
+            return
         if self.settings.wake_word_only:
-            m_wake = re.match(r"^(?:hey\s+|ok\s+|okay\s+)?(?:free\s*dive|free\s*fall|فري\s*دايف)[,:\s]*(.*)$", clean, re.I)
+            m_wake = re.match(r"^(?:hey\s+|ok\s+|okay\s+)?(?:free\s*dive|free\s*fall)[,:\s]*(.*)$", clean, re.I)
             if not m_wake:
                 self._set_header_status("Always-On Ready", EMERALD)
                 return
