@@ -101,6 +101,7 @@ class AppSettings:
     always_on_mic: bool = False
     wake_word_only: bool = False
     auto_start: bool = False
+    gemini_boost: bool = True
     max_edge: int = 512
     api_keys: dict[str, str] = field(default_factory=dict)
 

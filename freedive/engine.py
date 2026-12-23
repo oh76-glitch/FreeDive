@@ -678,6 +678,135 @@ class FreeDiveEngine:
             self._busy = False
             return
 
+        # Direct "Ask Gemini ..." / "Use Gemini to ..." fast lane (zero API key — uses your signed-in Chrome Gemini!)
+        m_gem = _re.match(r"^(?:ask\s+gemini(?:\s+to|\s+about)?|use\s+gemini\s+to)\s+(.+)$", clean_cmd, _re.I)
+        if m_gem and not guide:
+            g_q = m_gem.group(1).strip()
+            if g_q:
+                from .gemini_bridge import ask_gemini_app
+
+                self.on_state("working", "Asking Google Gemini…")
+                self.on_step(f'Asking Gemini: "{g_q[:34]}"', "working", 0.0)
+                if not live:
+                    msg = f'Would ask Gemini: "{g_q}" (dry-run)'
+                    self.on_step(msg, "done", 0.05)
+                    self.on_state("done", "Done")
+                    self.on_task_done("done", msg)
+                    self._busy = False
+                    return
+                ok_g, g_reply = await asyncio.to_thread(
+                    ask_gemini_app,
+                    f"{g_q}\n(Give a clear, concise answer with no filler.)",
+                    return_to_hwnd=target_hwnd,
+                )
+                if ok_g:
+                    self._record_recent(norm_task, g_reply[:160])
+                    self.on_step("Got response from Google Gemini", "done", 0.0)
+                    self.on_say(g_reply[:450])
+                    self.on_state("done", "Done")
+                    self.on_task_done("done", g_reply[:450])
+                else:
+                    self.on_step(f"Gemini error: {g_reply[:36]}", "error", 0.0)
+                    self.on_state("error", "Gemini error")
+                    self.on_task_done("error", g_reply)
+                self._busy = False
+                return
+
+        # Direct Gemini-boosted Word (.docx) & Excel (.xlsx) fast lanes when gemini_boost is enabled!
+        if self.settings.gemini_boost and not guide:
+            m_gdoc = _re.match(
+                r"^(?:write|create|make|draft)\s+(?:me\s+)?(?:a\s+)?(?:detailed\s+|short\s+|full\s+|professional\s+)?"
+                r"(?:word\s+)?(?:document|doc|essay|report)\s+(?:about|on|for)\s+(.+)$",
+                clean_cmd,
+                _re.I,
+            )
+            if m_gdoc:
+                topic = m_gdoc.group(1).strip().rstrip(".")
+                title = topic[:50].title()
+                self.on_state("working", "Drafting with Gemini…")
+                self.on_step(f'Drafting Word doc via Gemini: "{title[:28]}"', "working", 0.0)
+                if not live:
+                    msg = f'Would draft Word doc "{title}.docx" via Gemini (dry-run)'
+                    self.on_step(msg, "done", 0.05)
+                    self.on_state("done", "Done")
+                    self.on_task_done("done", msg)
+                    self._busy = False
+                    return
+                from .gemini_bridge import ask_gemini_app
+                from .office_tools import create_word_document
+
+                ok_g, g_reply = await asyncio.to_thread(
+                    ask_gemini_app,
+                    f"Write a well-structured document titled '{title}' about: {topic}. Use # for section headings and clean paragraphs. Output ONLY the document content with no intro.",
+                    return_to_hwnd=target_hwnd,
+                )
+                if ok_g:
+                    ok_d, path_or_err, fname = await asyncio.to_thread(
+                        create_word_document, title, g_reply, open_after=True
+                    )
+                    if ok_d:
+                        msg = f'Drafted with Gemini and opened "{fname}" on your Desktop.'
+                        self._record_recent(norm_task, msg)
+                        self.on_step(f'Created "{fname}" via Gemini', "done", 0.0)
+                        self.on_say(msg)
+                        self.on_state("done", "Done")
+                        self.on_task_done("done", msg)
+                    else:
+                        self.on_state("error", "Doc error")
+                        self.on_task_done("error", path_or_err)
+                else:
+                    self.on_state("error", "Gemini error")
+                    self.on_task_done("error", g_reply)
+                self._busy = False
+                return
+
+            m_gxls = _re.match(
+                r"^(?:create|make|build|generate)\s+(?:me\s+)?(?:an?\s+)?(?:excel\s+)"
+                r"(?:(?:budget|expense|tracker|schedule|plan|report|inventory)\s+)?"
+                r"(?:sheet|spreadsheet|workbook|table|file)?(?:\s+(?:for|about|of|with)\s+)?(.+)$",
+                clean_cmd,
+                _re.I,
+            )
+            if m_gxls:
+                topic = m_gxls.group(1).strip().rstrip(".")
+                title = (topic[:45] or "Spreadsheet").title()
+                self.on_state("working", "Building Excel with Gemini…")
+                self.on_step(f'Building Excel via Gemini: "{title[:28]}"', "working", 0.0)
+                if not live:
+                    msg = f'Would build Excel "{title}.xlsx" via Gemini (dry-run)'
+                    self.on_step(msg, "done", 0.05)
+                    self.on_state("done", "Done")
+                    self.on_task_done("done", msg)
+                    self._busy = False
+                    return
+                from .gemini_bridge import ask_gemini_app
+                from .office_tools import create_excel_spreadsheet
+
+                ok_g, g_reply = await asyncio.to_thread(
+                    ask_gemini_app,
+                    f"Create an Excel spreadsheet for: {clean_cmd}. Reply ONLY with plain comma-separated rows separated by newlines (first row headers, numeric values without currency symbols, Excel formulas like =SUM(B2:B5) where helpful). No markdown, no explanations.",
+                    return_to_hwnd=target_hwnd,
+                )
+                if ok_g:
+                    ok_x, path_or_err, fname = await asyncio.to_thread(
+                        create_excel_spreadsheet, title, g_reply, open_after=True
+                    )
+                    if ok_x:
+                        msg = f'Built with Gemini and opened "{fname}" on your Desktop.'
+                        self._record_recent(norm_task, msg)
+                        self.on_step(f'Created "{fname}" via Gemini', "done", 0.0)
+                        self.on_say(msg)
+                        self.on_state("done", "Done")
+                        self.on_task_done("done", msg)
+                    else:
+                        self.on_state("error", "Excel error")
+                        self.on_task_done("error", path_or_err)
+                else:
+                    self.on_state("error", "Gemini error")
+                    self.on_task_done("error", g_reply)
+                self._busy = False
+                return
+
         # 0. FAST EXACT UIA & INSTANT APP/SITE LAUNCH PATH (0.1–0.3s)
         # 00. Direct YouTube / Google search shortcut ("go on YouTube and search X", "search YouTube for X")
         m_yt_q = _re.match(

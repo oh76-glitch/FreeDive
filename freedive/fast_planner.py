@@ -37,9 +37,10 @@ from freefall.types import DisplayGeometry, Frame
 
 from .app_finder import APP_FINDER
 from .config_store import LANGUAGE_NAMES
+from .gemini_bridge import ask_gemini_app
 from .office_tools import add_calendar_event, create_excel_spreadsheet, create_word_document
 from .uia_bridge import bg_scroll_point, focus_window_by_name, list_open_windows, snapshot_elements
-from .win_helpers import get_foreground_hwnd, open_target
+from .win_helpers import copy_to_clipboard, focus_hwnd, get_foreground_hwnd, open_target
 
 _DANGEROUS_PS_RE = re.compile(
     r"\b(?:rm\s+-rf|remove-item\b.*-recurse|format-|clear-disk|stop-computer|restart-computer|"
@@ -177,7 +178,7 @@ Rules:
 - Read Current Screen Context (Window, URL/File, Open tabs, Visible text) FIRST to understand what the user is looking at!
 - For Chrome settings, ALWAYS make Step 1: `Open chrome://settings/search` (for search engine) or `Open chrome://settings` (NEVER "Click three-dot menu").
 - For Windows settings, make Step 1: `Open ms-settings:<page>`.
-- For creating Word documents, Excel spreadsheets, or Calendar events, use `create_doc`, `create_excel`, or `add_calendar` directly in Step 1 (NEVER open Word/Excel manually!).
+- For creating rich Word documents, Excel spreadsheets, or Calendar events, use `gemini_doc`, `gemini_excel`, `gemini_write`, or `add_calendar` directly in Step 1 (NEVER open Word/Excel manually!).
 - For searching YouTube or Google, write "Search YouTube for <query>" or "Search Google for <query>" in 1 step.
 - Only include steps the user actually asked for."""
 
@@ -198,8 +199,12 @@ web_search "q"        (jump directly to Google search results in Chrome in 1 ste
 scroll_find "text"    (scroll down until "text" appears)
 focus "WindowName"    (switch to an open window)
 run_ps "command"      (run a safe PowerShell command to read files/paths, inspect system, create files/folders, control volume; output returns next turn!)
-create_doc "Title" "Body text with \\n paragraphs"   (writes a real Word .docx file on Desktop and opens it in Word!)
-create_excel "Title" "Col1,Col2 | val1,val2 | Total,=SUM(B2:B2)"  (builds a real Excel .xlsx spreadsheet with formulas on Desktop and opens it in Excel!)
+ask_gemini "prompt"   (asks the user's Google Gemini app for smarter answers/research/ideas and speaks the reply!)
+gemini_write "prompt" (asks Google Gemini to write rich text, switches back to the active Word/Notepad/editor window, and pastes it cleanly!)
+gemini_doc "Title" "prompt"    (asks Google Gemini to write a full formatted Word .docx on Desktop and opens it in Word!)
+gemini_excel "Title" "prompt"  (asks Google Gemini to build a clean Excel .xlsx table with formulas on Desktop and opens it in Excel!)
+create_doc "Title" "Body text with \\n paragraphs"   (quick local Word .docx on Desktop)
+create_excel "Title" "Col1,Col2 | val1,val2 | Total,=SUM(B2:B2)"  (quick local Excel .xlsx on Desktop)
 add_calendar "Title" "YYYY-MM-DD HH:MM" 60  (saves .ics event and opens pre-filled Google Calendar event in Chrome!)
 scroll 500 500 0 360  (positive=down, negative=up)
 wait 1000             (wait ms)
@@ -215,7 +220,8 @@ Key Windows, Chrome & YouTube shortcuts you know:
 - Windows: `win+up` = maximize window, `alt+f4` = close window, `ctrl+l` = browser URL bar.
 
 Rules:
-- ALWAYS prefer `create_doc` for Word documents, `create_excel` for Excel spreadsheets, `add_calendar` for calendar events, and `open "chrome://settings/search"` for Chrome search engine settings (NEVER open Word/Excel/calendar.google.com manually!).
+- When the user asks to write an essay, summary, report, email, Word document, Excel sheet, or deep research question (or says "ask Gemini" / "use Gemini"): prefer `gemini_write` (if inside Word/Notepad/email), `gemini_doc` (new Word doc), `gemini_excel` (new Excel), or `ask_gemini` (questions/research) for Gemini-quality output!
+- For Chrome search engine settings, ALWAYS use `open "chrome://settings/search"` (and `add_calendar` for calendar events).
 - ALWAYS use Window, Current URL/File, Open tabs, and Visible on screen to understand ambiguous pronouns ("this", "it", "that file", "switch to YouTube", "summarize this") and repair slight voice-transcription slips!
 - If the user asks about a PDF, image, video, or page content not fully shown in Visible on screen, emit `need_vision` (or `run_ps` to read a local file!) so you actually inspect it instead of guessing.
 - If the user says you didn't do something or a previous step FAILED, DO NOT claim "already done" — actually perform the action now!
@@ -413,6 +419,22 @@ def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
     m_ps = re.match(r'^run_ps\s+["\'](.+)["\']$', line, re.I)
     if m_ps:
         return ("run_ps", m_ps.group(1).strip()[:300])
+    m_ag = re.match(r'^ask_gemini\s+["\'](.+)["\']$', line, re.I)
+    if m_ag:
+        return ("ask_gemini", m_ag.group(1).strip())
+    m_gw = re.match(r'^gemini_write\s+["\'](.+)["\']$', line, re.I)
+    if m_gw:
+        return ("gemini_write", m_gw.group(1).strip())
+    m_gd = re.match(r'^gemini_doc\s+["\']([^"\']+)["\'](?:\s+["\'](.+)["\'])?$', line, re.I)
+    if m_gd:
+        t_val = m_gd.group(1).strip()
+        p_val = (m_gd.group(2) or t_val).strip()
+        return ("gemini_doc", (t_val[:60], p_val))
+    m_gx = re.match(r'^gemini_excel\s+["\']([^"\']+)["\'](?:\s+["\'](.+)["\'])?$', line, re.I)
+    if m_gx:
+        t_val = m_gx.group(1).strip()
+        p_val = (m_gx.group(2) or t_val).strip()
+        return ("gemini_excel", (t_val[:60], p_val))
     m_doc = re.match(r'^create_doc\s+["\']([^"\']+)["\'](?:\s+["\'](.*)["\'])?$', line, re.I)
     if m_doc:
         return ("create_doc", (m_doc.group(1).strip(), (m_doc.group(2) or "").strip()))
@@ -867,6 +889,128 @@ class FastOllamaPlanner:
                     if on_step:
                         on_step(f"Ran system tool ({'ok' if ok_ps else 'blocked'})", "done" if ok_ps else "error", time.perf_counter() - t_p)
                     return True
+                if kind in ("ask_gemini", "gemini_write", "gemini_doc", "gemini_excel"):
+                    if acted:
+                        return True
+                    t_g = time.perf_counter()
+                    if on_step:
+                        on_step("Asking Google Gemini…", "working", 0.0)
+                    if kind == "ask_gemini":
+                        g_prompt = str(val)
+                        if live:
+                            ok_g, g_reply = await asyncio.to_thread(
+                                ask_gemini_app,
+                                f"{g_prompt}\n(Give a clear, concise answer with no preamble.)",
+                                return_to_hwnd=cur_target_hwnd,
+                            )
+                        else:
+                            ok_g, g_reply = True, f"(dry-run Gemini reply for: {g_prompt[:40]})"
+                        acted = True
+                        last_verb = "ask_gemini"
+                        turn_cmds.append(f'ask_gemini "{g_prompt[:40]}"')
+                        if ok_g:
+                            notes.append(f"Gemini: {g_reply[:300]}")
+                            last_summary = g_reply[:420]
+                            if on_step:
+                                on_step("Got answer from Gemini", "done", time.perf_counter() - t_g)
+                            executor.on_say(g_reply[:420])
+                            saw_done = True
+                        else:
+                            last_summary = g_reply
+                            if on_step:
+                                on_step(f"Gemini error: {g_reply[:36]}", "error", time.perf_counter() - t_g)
+                        return True
+
+                    if kind == "gemini_write":
+                        g_prompt = str(val)
+                        if live:
+                            ok_g, g_reply = await asyncio.to_thread(
+                                ask_gemini_app,
+                                f"{g_prompt}\n(Output ONLY the final clean text ready to paste into a document — no intro, no 'Sure!', no markdown fences.)",
+                                return_to_hwnd=cur_target_hwnd,
+                            )
+                        else:
+                            ok_g, g_reply = True, f"(dry-run Gemini essay for: {g_prompt[:40]})"
+                        acted = True
+                        last_verb = "gemini_write"
+                        turn_cmds.append(f'gemini_write "{g_prompt[:40]}"')
+                        if ok_g:
+                            if live:
+                                if cur_target_hwnd:
+                                    focus_hwnd(cur_target_hwnd)
+                                    await asyncio.sleep(0.15)
+                                type_cmd = Command("type", {"text": g_reply}, f'type "{g_reply[:40]}..."', 0)
+                                await executor.execute(type_cmd, frame)
+                            last_summary = "Done — drafted with Gemini and pasted right into your document."
+                            if on_step:
+                                on_step("Drafted with Gemini & pasted", "done", time.perf_counter() - t_g)
+                            saw_done = True
+                        else:
+                            last_summary = g_reply
+                            if on_step:
+                                on_step(f"Gemini error: {g_reply[:36]}", "error", time.perf_counter() - t_g)
+                        return True
+
+                    if kind == "gemini_doc":
+                        doc_title, g_prompt = val
+                        if live:
+                            ok_g, g_reply = await asyncio.to_thread(
+                                ask_gemini_app,
+                                f"Write a well-structured document titled '{doc_title}' about: {g_prompt}. Use # for section headings and clean paragraphs. Output ONLY the document text (no intro).",
+                                return_to_hwnd=cur_target_hwnd,
+                            )
+                            if ok_g:
+                                ok_d, path_or_err, fname = await asyncio.to_thread(
+                                    create_word_document, doc_title, g_reply, open_after=True
+                                )
+                            else:
+                                ok_d, path_or_err, fname = False, g_reply, doc_title
+                        else:
+                            ok_d, path_or_err, fname = True, f"Desktop/{doc_title}.docx", f"{doc_title}.docx"
+                        acted = True
+                        last_verb = "gemini_doc"
+                        turn_cmds.append(f'gemini_doc "{doc_title}"')
+                        if ok_d:
+                            last_summary = f'Drafted with Gemini and saved "{fname}" on your Desktop.'
+                            if on_step:
+                                on_step(f'Gemini Word doc "{fname}"', "done", time.perf_counter() - t_g)
+                            saw_done = True
+                        else:
+                            last_summary = path_or_err
+                            if on_step:
+                                on_step(f"Gemini doc error: {path_or_err[:34]}", "error", time.perf_counter() - t_g)
+                        return True
+
+                    if kind == "gemini_excel":
+                        x_title, g_prompt = val
+                        if live:
+                            ok_g, g_reply = await asyncio.to_thread(
+                                ask_gemini_app,
+                                f"Create a spreadsheet for '{x_title}': {g_prompt}. Reply ONLY with plain comma-separated rows separated by newlines (first row headers, numeric values without currency symbols, Excel formulas like =SUM(B2:B5) where helpful). No markdown, no explanations.",
+                                return_to_hwnd=cur_target_hwnd,
+                            )
+                            if ok_g:
+                                ok_x, path_or_err, fname = await asyncio.to_thread(
+                                    create_excel_spreadsheet, x_title, g_reply, open_after=True
+                                )
+                            else:
+                                ok_x, path_or_err, fname = False, g_reply, x_title
+                        else:
+                            ok_x, path_or_err, fname = True, f"Desktop/{x_title}.xlsx", f"{x_title}.xlsx"
+                        acted = True
+                        last_verb = "gemini_excel"
+                        turn_cmds.append(f'gemini_excel "{x_title}"')
+                        if ok_x:
+                            last_summary = f'Built with Gemini and saved "{fname}" on your Desktop.'
+                            if on_step:
+                                on_step(f'Gemini Excel "{fname}"', "done", time.perf_counter() - t_g)
+                            saw_done = True
+                        else:
+                            last_summary = path_or_err
+                            if on_step:
+                                on_step(f"Gemini Excel error: {path_or_err[:34]}", "error", time.perf_counter() - t_g)
+                        return True
+
                 if kind == "create_doc":
                     if acted:
                         return True

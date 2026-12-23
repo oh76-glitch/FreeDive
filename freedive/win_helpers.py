@@ -319,6 +319,23 @@ def copy_to_clipboard(text: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def read_clipboard() -> str:
+    """Read current Unicode text from the Windows clipboard cleanly via PowerShell Get-Clipboard."""
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", "Get-Clipboard -Raw"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=4,
+        )
+        return (proc.stdout or "").strip()
+    except Exception:
+        return ""
+
+
 # ---------------------------------------------------------------------------
 # Ollama auto-starter
 # ---------------------------------------------------------------------------
