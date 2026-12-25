@@ -160,8 +160,9 @@ class AutonomousAppFinder:
                     if not entry.is_dir():
                         continue
                     # Depth 1 & 2 inside each app folder (fast: ~120ms total)
+                    esc_entry = glob.escape(str(entry))
                     for pattern in ("*.exe", "*\\*.exe"):
-                        for exe in glob.glob(str(entry / pattern)):
+                        for exe in glob.glob(esc_entry + "\\" + pattern):
                             stem = Path(exe).stem
                             if len(stem) >= 3 and not _NOISE_EXE_RE.search(stem):
                                 _add(stem, exe, "exe", 5)
@@ -179,9 +180,14 @@ class AutonomousAppFinder:
     @staticmethod
     def _clean(s: str) -> str:
         low = re.sub(r"\s+", " ", (s or "").lower().strip())
-        for pref in _VENDOR_PREFIXES:
-            if low.startswith(pref):
-                low = low[len(pref):].strip()
+        # Strip articles & vendor prefixes iteratively ("the microsoft word" -> "word")
+        changed = True
+        while changed:
+            changed = False
+            for pref in ("the ", "my ", *_VENDOR_PREFIXES):
+                if low.startswith(pref):
+                    low = low[len(pref):].strip()
+                    changed = True
         return low
 
     @classmethod
@@ -209,7 +215,10 @@ class AutonomousAppFinder:
             if all(w in c_words for w in q_words):
                 return 0.89 - 0.02 * max(0, len(c_words) - len(q_words))
             if all(w in q_words for w in c_words):
-                return 0.85 - 0.02 * max(0, len(q_words) - len(c_words))
+                # Penalize extra query words strongly so "Job Application Portal" never false-matches "Portal"
+                extra = max(0, len(q_words) - len(c_words))
+                if len(c_words) >= 2 or extra <= 1:
+                    return 0.85 - 0.10 * extra
 
         if len(qc) >= 4 and qc in cc:
             return 0.80

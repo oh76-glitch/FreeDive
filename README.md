@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.9.0-22C55E?style=flat-square" alt="Version 0.9.0" />
+  <img src="https://img.shields.io/badge/version-0.10.0-22C55E?style=flat-square" alt="Version 0.10.0" />
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0D1210?style=flat-square&logo=windows&logoColor=22C55E" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/python-3.11%2B-0D1210?style=flat-square&logo=python&logoColor=22C55E" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/AI-Ollama%208B%20%2B%20Gemini-0D1210?style=flat-square&logo=ollama&logoColor=22C55E" alt="Ollama 8B + Gemini" />

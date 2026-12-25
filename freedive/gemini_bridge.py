@@ -34,25 +34,39 @@ GEMINI_APP_URL = "https://gemini.google.com/app"
 GEMINI_EXE = Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Gemini" / "Gemini.exe"
 
 
+def _is_gemini_title(name: str) -> bool:
+    low = (name or "").strip().lower()
+    if "gemini" not in low:
+        return False
+    # Exclude non-app pages like GitHub code tabs ("gemini_bridge.py") or API docs
+    if any(bad in low for bad in ("github", ".py", "api", "exchange", "crypto", "pricing", "docs")):
+        return False
+    return low.startswith(("google gemini", "gemini")) or "google gemini" in low
+
+
 def _find_gemini_tab_in_chrome():
-    """Find an already-open Chrome window and (optional) Gemini tab."""
+    """Find an already-open Chrome window and (optional) real Google Gemini tab."""
     root = auto.GetRootControl()
+    t0 = time.perf_counter()
     for w in root.GetChildren():
         try:
             nm = (w.Name or "").strip()
-            if "chrome" not in nm.lower() or w.IsOffscreen:
+            if "chrome" not in nm.lower():
                 continue
-            if "gemini" in nm.lower():
+            if _is_gemini_title(nm):
                 return w, None
-            # Search Chrome's top tab bar for an open Gemini tab
+            # Search Chrome's top tab strip only (skip DocumentControl DOM!)
             found_tab = None
 
             def walk_tabs(c, d=0):
                 nonlocal found_tab
-                if found_tab is not None or d > 9:
+                if found_tab is not None or d > 8 or (time.perf_counter() - t0) > 0.4:
                     return
                 try:
-                    if c.ControlTypeName == "TabItemControl" and "gemini" in (c.Name or "").lower():
+                    ct = c.ControlTypeName
+                    if ct == "DocumentControl":
+                        return
+                    if ct == "TabItemControl" and _is_gemini_title(c.Name or ""):
                         found_tab = c
                         return
                     for ch in c.GetChildren():
@@ -106,13 +120,14 @@ def _ensure_gemini_window(timeout_s: float = 8.0):
 
 
 def _scan_gemini_controls(win, budget_s: float = 0.75) -> dict[str, Any]:
-    """Scan Gemini's live UIA tree for prompt box, send button, stop button, and all Copy buttons."""
+    """Scan Gemini's live UIA tree for prompt box, send button, stop button, and response Copy buttons."""
     t0 = time.perf_counter()
     res: dict[str, Any] = {
         "prompt_box": None,
         "send_btn": None,
         "stop_btn": None,
         "copy_btns": [],
+        "copy_code_btns": [],
     }
 
     def walk(c, d=0):
@@ -132,10 +147,13 @@ def _scan_gemini_controls(win, budget_s: float = 0.75) -> dict[str, Any]:
                     res["send_btn"] = c
                 elif "stop response" in low or "stop generating" in low or low == "stop":
                     res["stop_btn"] = c
-                elif low in ("copy", "copy response", "copy code") or (low.startswith("copy") and "link" not in low):
+                elif low in ("copy", "copy response") or ("copy response" in low):
                     res["copy_btns"].append(c)
+                elif low == "copy code":
+                    res["copy_code_btns"].append(c)
             for ch in c.GetChildren():
-                if (ch.Name or "").strip().lower() == "bookmarks":
+                ch_low = (ch.Name or "").strip().lower()
+                if ch_low in ("bookmarks", "bookmarks bar"):
                     continue
                 walk(ch, d + 1)
                 if (time.perf_counter() - t0) > budget_s:
@@ -152,6 +170,7 @@ def ask_gemini_app(
     *,
     return_to_hwnd: int = 0,
     timeout_s: float = 32.0,
+    should_stop=None,
 ) -> tuple[bool, str]:
     """Ask the user's signed-in Gemini (in Chrome) a prompt, wait for completion, and return the copied response text."""
     clean_prompt = (prompt or "").strip()
@@ -159,28 +178,45 @@ def ask_gemini_app(
         return False, "Empty prompt"
 
     orig_hwnd = return_to_hwnd or get_foreground_hwnd()
-    with auto.UIAutomationInitializerInThread():
-        win = _ensure_gemini_window(timeout_s=8.0)
-        if win is None:
-            return False, "Could not open Google Gemini in Chrome."
+    prev_clipboard = read_clipboard()
+    hwnd = 0
+    try:
+        with auto.UIAutomationInitializerInThread():
+            win = _ensure_gemini_window(timeout_s=8.0)
+            if win is None:
+                return False, "Could not open Google Gemini in Chrome."
 
-        hwnd = int(win.NativeWindowHandle or 0)
-        if hwnd:
-            focus_hwnd(hwnd)
-            time.sleep(0.25)
+            hwnd = int(win.NativeWindowHandle or 0)
+            if hwnd:
+                focus_hwnd(hwnd)
+                time.sleep(0.25)
 
-        # Wait up to 5s for Gemini's prompt box to appear if page is still loading
-        ctrls = _scan_gemini_controls(win)
-        wait_load_until = time.monotonic() + 5.0
-        while ctrls["prompt_box"] is None and time.monotonic() < wait_load_until:
-            time.sleep(0.45)
+            # Wait up to 5s for Gemini's prompt box to appear; never blind-paste into an unrelated page!
             ctrls = _scan_gemini_controls(win)
+            wait_load_until = time.monotonic() + 5.0
+            while ctrls["prompt_box"] is None and time.monotonic() < wait_load_until:
+                if should_stop and should_stop():
+                    return False, "Cancelled."
+                time.sleep(0.45)
+                ctrls = _scan_gemini_controls(win)
 
-        before_copy_count = len(ctrls["copy_btns"])
+            if ctrls["prompt_box"] is None:
+                # Open a fresh Gemini tab explicitly if current tab wasn't actually Gemini
+                open_url_in_chrome(GEMINI_APP_URL)
+                time.sleep(2.2)
+                win2, _ = _find_gemini_tab_in_chrome()
+                if win2 is not None:
+                    win = win2
+                    hwnd = int(win.NativeWindowHandle or 0)
+                    if hwnd:
+                        focus_hwnd(hwnd)
+                ctrls = _scan_gemini_controls(win)
+                if ctrls["prompt_box"] is None:
+                    return False, "Could not locate Gemini's prompt box in Chrome (make sure you're signed in)."
 
-        # Focus prompt box (via UIA element or fallback bottom-center of Chrome Gemini window)
-        pbox = ctrls["prompt_box"]
-        if pbox is not None:
+            before_copy_count = len(ctrls["copy_btns"])
+
+            pbox = ctrls["prompt_box"]
             try:
                 r = pbox.BoundingRectangle
                 if r.width() > 20 and r.height() > 10:
@@ -189,103 +225,98 @@ def ask_gemini_app(
                     pbox.SetFocus()
             except Exception:
                 pass
-        else:
-            # Fallback: Gemini input bar sits near bottom-center (~50% X, ~87% Y)
-            try:
-                wr = win.BoundingRectangle
-                atomic_click_and_restore(wr.left + wr.width() * 0.50, wr.top + wr.height() * 0.87)
-            except Exception:
-                return False, "Could not locate Gemini input box."
 
-        time.sleep(0.12)
-        if hwnd:
-            focus_hwnd(hwnd)
-            time.sleep(0.08)
+            time.sleep(0.12)
+            if hwnd:
+                focus_hwnd(hwnd)
+                time.sleep(0.08)
 
-        # Paste prompt cleanly via clipboard + Ctrl+V, then press Enter!
-        sentinel = "__FREEDIVE_GEMINI_SENTINEL__"
-        copy_to_clipboard(clean_prompt)
-        time.sleep(0.06)
-        b = _send_backend()
-        b.post(OSEvent("key_down", key="control"))
-        b.post(OSEvent("key_down", key="v"))
-        time.sleep(0.03)
-        b.post(OSEvent("key_up", key="v"))
-        b.post(OSEvent("key_up", key="control"))
-        time.sleep(0.18)
-        b.post(OSEvent("key_down", key="return"))
-        time.sleep(0.03)
-        b.post(OSEvent("key_up", key="return"))
+            # Paste prompt cleanly via clipboard + Ctrl+V, then press Enter!
+            sentinel = "__FREEDIVE_GEMINI_SENTINEL__"
+            copy_to_clipboard(clean_prompt)
+            time.sleep(0.06)
+            b = _send_backend()
+            b.post(OSEvent("key_down", key="control"))
+            b.post(OSEvent("key_down", key="v"))
+            time.sleep(0.03)
+            b.post(OSEvent("key_up", key="v"))
+            b.post(OSEvent("key_up", key="control"))
+            time.sleep(0.18)
+            b.post(OSEvent("key_down", key="return"))
+            time.sleep(0.03)
+            b.post(OSEvent("key_up", key="return"))
 
-        # Wait for Gemini to start & finish generating!
-        deadline = time.monotonic() + timeout_s
-        saw_generating = False
-        stable_ticks = 0
-        final_copy_btn = None
-        time.sleep(1.2)
+            # Wait for Gemini to start & finish generating!
+            deadline = time.monotonic() + timeout_s
+            saw_generating = False
+            stable_ticks = 0
+            final_copy_btn = None
+            time.sleep(1.2)
 
-        while time.monotonic() < deadline:
-            ctrls = _scan_gemini_controls(win, budget_s=0.65)
-            stop_btn = ctrls["stop_btn"]
-            copy_btns = ctrls["copy_btns"]
-            if stop_btn is not None:
-                saw_generating = True
-                stable_ticks = 0
-            elif len(copy_btns) > before_copy_count or (saw_generating and copy_btns):
-                stable_ticks += 1
-                final_copy_btn = copy_btns[-1]
-                if stable_ticks >= 2:
-                    break
-            elif copy_btns and time.monotonic() > (deadline - timeout_s + 5.5):
-                # Short/fast reply where Stop button disappeared before our first poll
-                final_copy_btn = copy_btns[-1]
-                break
-            time.sleep(0.55)
+            while time.monotonic() < deadline:
+                if should_stop and should_stop():
+                    return False, "Cancelled."
+                ctrls = _scan_gemini_controls(win, budget_s=0.65)
+                stop_btn = ctrls["stop_btn"]
+                copy_btns = ctrls["copy_btns"]
+                if stop_btn is not None:
+                    saw_generating = True
+                    stable_ticks = 0
+                elif len(copy_btns) > before_copy_count or (saw_generating and copy_btns):
+                    stable_ticks += 1
+                    final_copy_btn = copy_btns[-1]
+                    if stable_ticks >= 2:
+                        break
+                time.sleep(0.55)
 
-        if final_copy_btn is None:
-            return False, "Gemini did not finish responding in time."
+            if final_copy_btn is None:
+                return False, "Gemini did not finish responding in time."
 
-        # Put sentinel in clipboard, click Gemini's Copy button, and read exact response!
-        copy_to_clipboard(sentinel)
-        time.sleep(0.06)
-        ok_click, _ = _invoke_control(final_copy_btn)
-        if not ok_click:
-            try:
-                cr = final_copy_btn.BoundingRectangle
-                atomic_click_and_restore(cr.left + cr.width() / 2, cr.top + cr.height() / 2)
-            except Exception:
-                pass
-        else:
-            # Some Chromium Copy buttons only copy on a real pointer click
-            time.sleep(0.22)
-            if read_clipboard() == sentinel:
+            # Put sentinel in clipboard, click Gemini's Copy response button, and read exact response!
+            copy_to_clipboard(sentinel)
+            time.sleep(0.06)
+            ok_click, _ = _invoke_control(final_copy_btn)
+            if not ok_click:
                 try:
                     cr = final_copy_btn.BoundingRectangle
                     atomic_click_and_restore(cr.left + cr.width() / 2, cr.top + cr.height() / 2)
                 except Exception:
                     pass
+            else:
+                time.sleep(0.22)
+                if read_clipboard() == sentinel:
+                    try:
+                        cr = final_copy_btn.BoundingRectangle
+                        atomic_click_and_restore(cr.left + cr.width() / 2, cr.top + cr.height() / 2)
+                    except Exception:
+                        pass
 
-        time.sleep(0.25)
-        reply = read_clipboard()
-        if not reply or reply == sentinel or reply == clean_prompt:
-            # One extra retry click on the Copy button
+            time.sleep(0.25)
+            reply = read_clipboard()
+            if not reply or reply == sentinel or reply == clean_prompt:
+                try:
+                    cr = final_copy_btn.BoundingRectangle
+                    atomic_click_and_restore(cr.left + cr.width() / 2, cr.top + cr.height() / 2)
+                    time.sleep(0.30)
+                    reply = read_clipboard()
+                except Exception:
+                    pass
+
+            if not reply or reply == sentinel or reply == clean_prompt:
+                return False, "Could not copy Gemini's reply from the page."
+
+            reply = re.sub(r"^```[a-zA-Z]*\s*\n?", "", reply.strip())
+            reply = re.sub(r"\n?```\s*$", "", reply).strip()
+            return True, reply
+    finally:
+        if orig_hwnd and orig_hwnd != hwnd:
             try:
-                cr = final_copy_btn.BoundingRectangle
-                atomic_click_and_restore(cr.left + cr.width() / 2, cr.top + cr.height() / 2)
-                time.sleep(0.30)
-                reply = read_clipboard()
+                focus_hwnd(orig_hwnd)
+                time.sleep(0.12)
             except Exception:
                 pass
-
-        # Restore focus to the user's original window (e.g. Microsoft Word!)
-        if orig_hwnd and orig_hwnd != hwnd:
-            focus_hwnd(orig_hwnd)
-            time.sleep(0.15)
-
-        if not reply or reply == sentinel or reply == clean_prompt:
-            return False, "Could not copy Gemini's reply from the page."
-
-        # Clean markdown fences if Gemini wrapped output
-        reply = re.sub(r"^```[a-zA-Z]*\s*\n?", "", reply.strip())
-        reply = re.sub(r"\n?```\s*$", "", reply).strip()
-        return True, reply
+        if prev_clipboard and prev_clipboard != "__FREEDIVE_GEMINI_SENTINEL__":
+            try:
+                copy_to_clipboard(prev_clipboard)
+            except Exception:
+                pass

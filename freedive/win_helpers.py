@@ -137,8 +137,8 @@ def create_tray_icon_image(size: int = 64, color: str = "#F06A3E") -> Image.Imag
     draw.polygon(beak, fill=color)
     draw.line([(9 * s, 9 * s), (42 * s, 21 * s)], fill="#FFFFFF", width=max(2, int(3 * s)))
     draw.line([(9 * s, 9 * s), (22 * s, 42 * s)], fill="#FFFFFF", width=max(2, int(3 * s)))
-    # Subtle warm highlight dot
-    draw.ellipse([25 * s, 25 * s, 35 * s, 35 * s], fill="#FF9873")
+    # Subtle emerald highlight dot
+    draw.ellipse([25 * s, 25 * s, 35 * s, 35 * s], fill="#86EFAC")
     return img
 
 
@@ -157,6 +157,22 @@ _KNOWN_FOLDERS = {
     "home": lambda: Path.home(),
 }
 
+_WINDOWS_SETTINGS_PAGES: dict[str, str] = {
+    "settings": "ms-settings:",
+    "windows settings": "ms-settings:",
+    "sound settings": "ms-settings:sound",
+    "audio settings": "ms-settings:sound",
+    "volume settings": "ms-settings:sound",
+    "display settings": "ms-settings:display",
+    "bluetooth settings": "ms-settings:bluetooth",
+    "wifi settings": "ms-settings:network-wifi",
+    "wi-fi settings": "ms-settings:network-wifi",
+    "network settings": "ms-settings:network",
+    "default apps": "ms-settings:defaultapps",
+    "chrome settings": "chrome://settings",
+    "search engine settings": "chrome://settings/search",
+}
+
 _KNOWN_WEBSITES: dict[str, str] = {
     "youtube": "https://www.youtube.com",
     "google": "https://www.google.com",
@@ -170,6 +186,7 @@ _KNOWN_WEBSITES: dict[str, str] = {
     "reddit": "https://www.reddit.com",
     "twitter": "https://x.com",
     "x": "https://x.com",
+    "tradingview": "https://www.tradingview.com",
 }
 
 _DOMAIN_RE = re.compile(
@@ -179,14 +196,52 @@ _DOMAIN_RE = re.compile(
 )
 
 
+def resolve_youtube_first_video(query: str, timeout_s: float = 4.0) -> str:
+    """Resolve the top YouTube watch URL for `query`, falling back to search results URL."""
+    from urllib.parse import quote_plus
+
+    q = (query or "").strip()
+    search_url = f"https://www.youtube.com/results?search_query={quote_plus(q)}"
+    if not q:
+        return "https://www.youtube.com"
+    try:
+        import httpx
+
+        resp = httpx.get(
+            search_url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=timeout_s,
+            follow_redirects=True,
+        )
+        if resp.status_code == 200 and resp.text:
+            m = re.search(r'"videoRenderer"\s*:\s*\{\s*"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"', resp.text)
+            if not m:
+                m = re.search(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"', resp.text)
+            if m:
+                return f"https://www.youtube.com/watch?v={m.group(1)}"
+    except Exception:
+        pass
+    return search_url
+
+
 def find_installed_app(name: str) -> bool:
-    """Dynamically check if `name` matches any website, Windows app, EXE, shortcut, or user file."""
+    """Dynamically check if `name` matches any website, Windows settings URI, app, EXE, shortcut, or user file."""
     from .app_finder import APP_FINDER
 
     low = (name or "").strip().lower()
     if not low:
         return False
-    if low in _KNOWN_WEBSITES or low in _KNOWN_FOLDERS:
+    if low in _WINDOWS_SETTINGS_PAGES or low in _KNOWN_WEBSITES or low in _KNOWN_FOLDERS:
+        return True
+    if low in ("dialer", "phone dialer", "phone"):
+        return True
+    if low.startswith(("ms-settings:", "chrome://", "edge://", "tel:", "ms-phone:", "mailto:")):
         return True
     if APP_FINDER.find_app(name) is not None:
         return True
@@ -259,16 +314,51 @@ def open_target(raw: str) -> tuple[bool, str, str]:
 
     low = target.lower()
 
-    # 1. Explicit web / Chrome internal / Windows settings / mailto links
-    if low.startswith(("https://", "http://", "chrome://", "mailto:", "ms-settings:")):
+    # 1. Explicit web / Chrome / Windows settings / phone / app protocol links
+    _OS_SCHEMES = (
+        "mailto:", "ms-settings:", "ms-phone:", "ms-clock:", "ms-screenclip:",
+        "ms-availablenetworks:", "ms-windows-store:", "tel:", "spotify:", "discord:", "steam:", "whatsapp:",
+    )
+    if low.startswith(("https://", "http://", "chrome://", "edge://")) or low.startswith(_OS_SCHEMES):
         try:
-            if low.startswith(("mailto:", "ms-settings:")):
+            if low.startswith(_OS_SCHEMES):
                 os.startfile(target)
-                return True, "app" if low.startswith("ms-settings:") else "draft", target
+                return True, "app" if not low.startswith("mailto:") else "draft", target
+            if low.startswith("edge://"):
+                edge = shutil.which("msedge") or shutil.which("msedge.exe")
+                if edge:
+                    subprocess.Popen([edge, target], creationflags=subprocess.DETACHED_PROCESS)
+                else:
+                    os.startfile(target)
+                return True, "url", target
+            if low.startswith("chrome://") and not find_chrome_exe():
+                return False, "Google Chrome is not installed", target
             open_url_in_chrome(target)
             return True, "url", target
         except Exception as exc:
             return False, f"could not open link: {exc}", target
+
+    # 1b. Named Windows/Chrome Settings shortcuts ("sound settings", "chrome settings", etc.)
+    if low in _WINDOWS_SETTINGS_PAGES:
+        return open_target(_WINDOWS_SETTINGS_PAGES[low])
+
+    # 1c. Phone / Dialer helper
+    if low in ("dialer", "phone dialer", "phone"):
+        pl = APP_FINDER.find_app("Phone Link")
+        if pl is not None:
+            return APP_FINDER.launch("Phone Link")
+        d_exe = shutil.which("dialer.exe")
+        if d_exe:
+            try:
+                subprocess.Popen([d_exe], creationflags=subprocess.DETACHED_PROCESS)
+                return True, "app", "Phone Dialer"
+            except Exception:
+                pass
+        try:
+            os.startfile("ms-phone:")
+            return True, "app", "Phone Link"
+        except Exception as exc:
+            return False, f"could not open dialer: {exc}", "Dialer"
 
     # 2. Bare domain like github.com or youtube.com/watch
     if " " not in target and _DOMAIN_RE.match(target):
@@ -297,9 +387,14 @@ def open_target(raw: str) -> tuple[bool, str, str]:
             return True, "folder", str(folder)
 
     # 5. Existing explicit file/folder path
-    if (":" in target or "\\" in target) and Path(target).exists():
-        os.startfile(target)
-        return True, "folder" if Path(target).is_dir() else "app", Path(target).name or target
+    if ":" in target or "\\" in target:
+        try:
+            p = Path(target)
+            if p.exists():
+                os.startfile(target)
+                return True, "folder" if p.is_dir() else "app", p.name or target
+        except OSError:
+            pass
 
     # 6. Autonomous Windows Discovery (Start Menu, Get-StartApps, Registry App Paths, Program Files, PATH, User files)
     return APP_FINDER.launch(target)
@@ -379,7 +474,7 @@ def ensure_ollama_running(wait_s: float = 15.0) -> bool:
 
 
 class LocalSpeaker:
-    """Speaks short replies using Windows built-in SAPI SpeechSynthesizer."""
+    """Speaks short replies using Windows built-in SAPI SpeechSynthesizer with zero-gap VAD echo guard."""
 
     def __init__(self) -> None:
         self._proc: subprocess.Popen | None = None
@@ -387,14 +482,32 @@ class LocalSpeaker:
         self._q: queue.Queue[str | None] = queue.Queue()
         self._enabled = True
         self._speaking_until = 0.0
+        self._pending = 0
+        self._last_spoken_text = ""
+        self._last_spoken_t = 0.0
         self._thread = threading.Thread(target=self._worker, daemon=True, name="freedive-tts")
         self._thread.start()
 
     @property
     def speaking(self) -> bool:
         with self._lock:
-            active = self._proc is not None and self._proc.poll() is None
-        return active or (time.monotonic() < self._speaking_until)
+            active = (self._proc is not None and self._proc.poll() is None) or self._pending > 0
+            until = self._speaking_until
+        return active or (time.monotonic() < until)
+
+    def is_recent_echo(self, heard: str, window_s: float = 5.0) -> bool:
+        """Return True if `heard` closely matches text FreeDive just spoke aloud."""
+        with self._lock:
+            last_txt = self._last_spoken_text
+            last_t = self._last_spoken_t
+        if not last_txt or (time.monotonic() - last_t) > window_s:
+            return False
+        h_words = set(re.findall(r"[a-z0-9]+", (heard or "").lower()))
+        s_words = set(re.findall(r"[a-z0-9]+", last_txt.lower()))
+        if not h_words or not s_words:
+            return False
+        overlap = len(h_words & s_words) / max(1, len(h_words))
+        return overlap >= 0.65
 
     @property
     def enabled(self) -> bool:
@@ -411,6 +524,12 @@ class LocalSpeaker:
         if not self._enabled or not clean:
             return
         self.stop()
+        with self._lock:
+            self._pending += 1
+            # Immediately shield VAD during the 400-800ms PowerShell/SAPI startup window!
+            self._speaking_until = max(self._speaking_until, time.monotonic() + 1.4)
+            self._last_spoken_text = clean[:450]
+            self._last_spoken_t = time.monotonic()
         self._q.put(clean[:450])
 
     def stop(self) -> None:
@@ -420,6 +539,7 @@ class LocalSpeaker:
             except queue.Empty:
                 break
         with self._lock:
+            self._pending = 0
             if self._proc and self._proc.poll() is None:
                 try:
                     self._proc.terminate()
@@ -432,16 +552,18 @@ class LocalSpeaker:
             "Add-Type -AssemblyName System.Speech; "
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
             "$s.Rate = 1; "
-            "$s.Speak($env:FREEFALL_TTS_TEXT)"
+            "$s.Speak($env:FREEDIVE_TTS_TEXT)"
         )
         while True:
             text = self._q.get()
             if text is None:
                 break
             if not self._enabled:
+                with self._lock:
+                    self._pending = max(0, self._pending - 1)
                 continue
             env = os.environ.copy()
-            env["FREEFALL_TTS_TEXT"] = text
+            env["FREEDIVE_TTS_TEXT"] = text
             try:
                 proc = subprocess.Popen(
                     ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
@@ -450,14 +572,18 @@ class LocalSpeaker:
                 )
                 with self._lock:
                     self._proc = proc
+                    self._last_spoken_text = text
+                    self._last_spoken_t = time.monotonic()
                 proc.wait()
             except Exception:
                 pass
             finally:
                 with self._lock:
                     self._proc = None
-                # 0.45s acoustic cooldown so Always-On mic doesn't hear TTS echo
-                self._speaking_until = time.monotonic() + 0.45
+                    self._pending = max(0, self._pending - 1)
+                    self._last_spoken_t = time.monotonic()
+                    # 0.85s acoustic cooldown so Always-On mic never hears speaker tail echo
+                    self._speaking_until = time.monotonic() + 0.85
 
 
 # ---------------------------------------------------------------------------
@@ -672,12 +798,14 @@ class ContinuousVoiceMonitor:
             pre_buf: collections.deque[bytes] = collections.deque(maxlen=7)  # ~0.45s pre-roll
             speech_chunks: list[bytes] = []
             in_speech = False
+            onset_blocks = 0
+            voiced_blocks = 0
             silence_blocks = 0
             noise_floor = 0.012
             max_blocks = int(12.0 * self.rate / block)
 
             def _cb(indata, frames, time_info, status):
-                nonlocal in_speech, silence_blocks, noise_floor, speech_chunks
+                nonlocal in_speech, onset_blocks, voiced_blocks, silence_blocks, noise_floor, speech_chunks
                 if not self._running:
                     return
                 if self.should_pause and self.should_pause():
@@ -685,6 +813,8 @@ class ContinuousVoiceMonitor:
                         in_speech = False
                         speech_chunks = []
                         silence_blocks = 0
+                    onset_blocks = 0
+                    voiced_blocks = 0
                     pre_buf.clear()
                     return
 
@@ -704,11 +834,18 @@ class ContinuousVoiceMonitor:
                 thresh = max(0.032, min(0.11, noise_floor * 3.2))
                 if not in_speech:
                     # Slowly track ambient room noise floor when quiet
-                    noise_floor = noise_floor * 0.96 + min(rms, 0.04) * 0.04
+                    if rms < thresh:
+                        noise_floor = noise_floor * 0.96 + min(rms, 0.04) * 0.04
+                        onset_blocks = 0
+                    else:
+                        onset_blocks += 1
                     pre_buf.append(pcm)
-                    if rms >= thresh:
+                    # Require >= 3 consecutive voiced blocks (~192ms) so single keyboard clacks/coughs never trigger!
+                    if onset_blocks >= 3:
                         in_speech = True
                         silence_blocks = 0
+                        voiced_blocks = onset_blocks
+                        onset_blocks = 0
                         speech_chunks = list(pre_buf)
                         pre_buf.clear()
                         if self.on_speech_start:
@@ -722,14 +859,17 @@ class ContinuousVoiceMonitor:
                         silence_blocks += 1
                     else:
                         silence_blocks = 0
+                        voiced_blocks += 1
                     # End of utterance after ~1.05s silence (16 blocks) or 12s max
                     if silence_blocks >= 16 or len(speech_chunks) >= max_blocks:
                         audio = b"".join(speech_chunks)
+                        vb = voiced_blocks
                         in_speech = False
                         speech_chunks = []
                         silence_blocks = 0
-                        # Require at least ~0.45s of captured audio
-                        if len(audio) >= int(self.rate * 2 * 0.45):
+                        voiced_blocks = 0
+                        # Require >= 4 voiced blocks (~256ms real speech) AND >= 0.45s captured audio
+                        if vb >= 4 and len(audio) >= int(self.rate * 2 * 0.45):
                             try:
                                 self.on_utterance(audio, self.rate)
                             except Exception:

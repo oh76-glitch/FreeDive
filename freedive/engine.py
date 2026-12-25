@@ -410,6 +410,7 @@ class FreeDiveEngine:
             get_model=lambda: self.settings.provider,
             on_watch_status=self._handle_watch_status,
             on_trigger=self._handle_watch_trigger,
+            is_busy=lambda: self._busy,
         )
         self._watcher.start_background()
         self._current_kill: KillSwitch | None = None
@@ -418,6 +419,8 @@ class FreeDiveEngine:
         self._busy = False
         self._last_scroll: tuple[float, int, int] | None = None
         self._recent_turns: list[tuple[float, str, str]] = []
+        self._shutdown_evt = threading.Event()
+        self._keepalive_started = False
 
     @property
     def busy(self) -> bool:
@@ -447,6 +450,7 @@ class FreeDiveEngine:
         return self._watcher.stop_watch()
 
     def shutdown(self) -> None:
+        self._shutdown_evt.set()
         self._watcher.stop_background()
         self.stop_current("app closing")
         try:
@@ -489,13 +493,15 @@ class FreeDiveEngine:
 
                     httpx.post(
                         "http://127.0.0.1:11434/api/chat",
-                        json={"model": model_name, "messages": [], "keep_alive": "60m"},
+                        json={"model": model_name, "messages": [], "keep_alive": "60m", "options": {"num_ctx": 3072}},
                         timeout=45.0,
                     )
                 except Exception as exc:
                     self.on_log(f"Ollama warmup note: {exc}")
-                # Start lightweight 25-min background GPU keep-alive so 8B never unloads while FreeDive is open!
-                threading.Thread(target=self._ollama_keepalive_loop, daemon=True, name="freedive-gpu-keepalive").start()
+                # Start ONE lightweight 25-min background GPU keep-alive thread (never leak duplicates!)
+                if not self._keepalive_started:
+                    self._keepalive_started = True
+                    threading.Thread(target=self._ollama_keepalive_loop, daemon=True, name="freedive-gpu-keepalive").start()
             else:
                 self.on_log("Ollama is not running on 127.0.0.1:11434.")
         # 2. Preload local English speech model so first voice command is instant!
@@ -511,15 +517,14 @@ class FreeDiveEngine:
     def _ollama_keepalive_loop(self) -> None:
         import httpx
 
-        while True:
-            time.sleep(25 * 60)
+        while not self._shutdown_evt.wait(25 * 60):
             if not self.settings.provider.startswith("ollama:"):
                 continue
             model_name = self.settings.provider.split(":", 1)[1].strip()
             try:
                 httpx.post(
                     "http://127.0.0.1:11434/api/chat",
-                    json={"model": model_name, "messages": [], "keep_alive": "60m"},
+                    json={"model": model_name, "messages": [], "keep_alive": "60m", "options": {"num_ctx": 3072}},
                     timeout=15.0,
                 )
             except Exception:
@@ -576,7 +581,7 @@ class FreeDiveEngine:
 
     @staticmethod
     def filter_english_transcript(raw_text: str) -> str:
-        """Clean Whisper output and drop non-Latin scripts or pure silence hallucinations."""
+        """Clean Whisper output and drop non-Latin scripts, repetition loops, vocalizations, or silence hallucinations."""
         import re as _re
 
         text = clean_transcript(raw_text).lstrip("-•*—– \"'\t").strip()
@@ -586,8 +591,12 @@ class FreeDiveEngine:
         ascii_letters = [ch for ch in letters if "a" <= ch.lower() <= "z"]
         if letters and (len(ascii_letters) / len(letters)) < 0.75:
             return ""
-        norm = _re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
-        if len(norm) < 2 or norm in {
+        norm = _re.sub(r"[^a-z0-9\s]", " ", text.lower())
+        norm = _re.sub(r"\s+", " ", norm).strip()
+        if len(norm) < 2:
+            return ""
+        # Exact hallucination / noise phrases
+        if norm in {
             "you",
             "thank you",
             "thanks",
@@ -614,9 +623,94 @@ class FreeDiveEngine:
             "and",
             "i",
             "a",
+            "music",
+            "applause",
+            "laughter",
         }:
             return ""
+        words = _re.findall(r"[a-z]+", norm)
+        if not words:
+            return ""
+        # Repetition-loop killer: "Okay, okay, okay, okay." / "Mas... Mas... Mas..."
+        if len(words) >= 4 and (len(set(words)) / len(words)) <= 0.35:
+            return ""
+        if _re.search(r"\b([a-z]+)(?:\s+\1){2,}\b", norm):
+            return ""
+        # Elongated vocalization killer: "Zaaaaaah", "uhhhhh", "wooooow" (unless real action verb present)
+        _ACTION_CUE = _re.compile(
+            r"\b(?:open|close|play|pause|stop|cancel|search|find|click|press|type|write|create|make|"
+            r"scroll|turn|mute|unmute|switch|focus|go|watch|ask|maximize|minimize|refresh|reload|add|schedule)\b",
+            _re.I,
+        )
+        if _re.search(r"([a-z])\1{3,}", norm) and not _ACTION_CUE.search(norm):
+            return ""
+        # All-filler utterance killer
+        _FILLERS = {
+            "okay", "ok", "alright", "yeah", "yep", "yes", "no", "nope", "um", "uh", "hmm", "huh",
+            "oh", "ah", "so", "well", "like", "right", "sure", "just", "please", "hey", "hi", "yo",
+            "buddy", "bro", "man", "dude", "freedive", "freefall",
+        }
+        if all(w in _FILLERS for w in words):
+            return ""
         return text
+
+    @staticmethod
+    def classify_intent(raw_text: str, *, from_vad: bool = False) -> tuple[str, str]:
+        """0ms Intent Gate: returns (kind, reply) where kind is 'stop' | 'chat' | 'ignore' | 'task'."""
+        import re as _re
+
+        t = (raw_text or "").strip().strip("?.! ").strip()
+        if not t:
+            return "ignore", ""
+        low = _re.sub(r"\s+", " ", t.lower())
+
+        # 1. Explicit Stop / Cancel / Already-Finished guard (NEVER launch a new LLM run!)
+        if _re.match(
+            r"^(?:stop(?:\s+(?:it|that|now|everything|all|freedive|please|doing\s+that|talking|speaking))?|"
+            r"stop[\s,]+(?:you\s+)?(?:finished|done)\b.*|"
+            r"cancel(?:\s+(?:it|that|this|everything))?|abort|never\s*mind|forget\s+it|shut\s+up|be\s+quiet|"
+            r"that'?s\s+(?:enough|all|it)|(?:you\s+)?finished\s+it\b.*|(?:we'?re|i'?m|it'?s|so|all)\s+done\b.*)$",
+            low,
+        ):
+            return "stop", "Stopped."
+
+        # 2. Praise / Appreciation (0ms friendly reply, zero desktop clicks!)
+        if _re.match(
+            r"^(?:(?:good|great|nice|awesome|amazing)\s+(?:job|work)|well\s+done|thank(?:s|\s+you)(?:\s+so\s+much)?|"
+            r"bravo|perfect|you'?re\s+(?:the\s+best|awesome|great))(?:\s*,?\s*(?:buddy|bro|man|dude|freedive))?$",
+            low,
+        ):
+            return "chat", "Anytime!"
+
+        # 3. Conversational greetings / listening checks / exclamations with NO actionable task
+        _TASK_CUE = _re.compile(
+            r"\b(?:open|close|play|pause|resume|search|find|click|press|type|write|create|make|draft|"
+            r"scroll|turn|mute|unmute|switch|focus|go|watch|ask|gemini|maximize|minimize|refresh|reload|"
+            r"add|schedule|copy|paste|save|delete|summarize|explain|read|check|volume|louder|quieter|"
+            r"tab|tabs|chrome|youtube|word|excel|calendar|notepad|settings|pdf|screen|file|folder)\b",
+            _re.I,
+        )
+        if _re.match(r"^(?:can\s+you\s+hear\s+me|you\s+hear\s+(?:me|what\s+i'?m\s+saying)|are\s+you\s+(?:there|listening))$", low):
+            return "chat", "Yes, I'm here and listening!"
+        if _re.match(r"^(?:how\s+about\s+that|next\s+time[\s,]+(?:yes\s+)?i(?:'m|\s+am)\s+here|good\s+luck\b.*)$", low):
+            return "ignore", ""
+        if _re.match(r"^(?:hi|hello|hey)(?:[\s,!]+|$)", low) and not _TASK_CUE.search(low):
+            return "chat", "Hey! Tell me what you'd like me to do."
+
+        # 4. Always-On VAD ambient-speech guard: drop pure side-chatter with no command/question cue
+        if from_vad:
+            _QUESTION_CUE = _re.compile(
+                r"\b(?:what|who|where|when|why|how\s+(?:much|many|do|to|is|are|can)|which|is\s+the|are\s+there|tell\s+me)\b",
+                _re.I,
+            )
+            _FOLLOWUP_CUE = _re.compile(
+                r"\b(?:again|more|back|forward|next|previous|louder|quieter|bigger|smaller|undo|redo|retry|instead)\b",
+                _re.I,
+            )
+            if not (_TASK_CUE.search(low) or _QUESTION_CUE.search(low) or _FOLLOWUP_CUE.search(low)):
+                return "ignore", ""
+
+        return "task", ""
 
     def transcribe_async(self, pcm: bytes, rate: int, callback: Callable[[str, str | None], None]) -> None:
         """Transcribe recorded PCM16 audio on the background loop and invoke callback(text, error)."""
@@ -649,29 +743,71 @@ class FreeDiveEngine:
     def _record_recent(self, user_text: str, summary: str) -> None:
         now = time.monotonic()
         self._recent_turns.append((now, user_text[:100], (summary or "Done")[:100]))
-        self._recent_turns = [t for t in self._recent_turns[-4:] if now - t[0] <= 240.0]
+        self._recent_turns = [t for t in self._recent_turns[-4:] if now - t[0] <= 60.0]
 
-    def _get_recent_context(self) -> list[str]:
+    def _get_recent_context(self, current_task: str = "") -> list[str]:
+        import re as _re
+
         now = time.monotonic()
-        self._recent_turns = [t for t in self._recent_turns[-4:] if now - t[0] <= 240.0]
-        return [f'User: "{u}" -> {s}' for _ts, u, s in self._recent_turns[-3:]]
+        self._recent_turns = [t for t in self._recent_turns[-4:] if now - t[0] <= 60.0]
+        if not self._recent_turns:
+            return []
+        # Gate context injection so unrelated past turns never hijack a fresh request!
+        if current_task and not _re.search(
+            r"\b(?:it|that|this|them|those|again|too|also|same|previous|last|more|didn'?t|did\s+not|"
+            r"still|instead|else|another|both|there|here|already|didn|forgot)\b",
+            current_task,
+            _re.I,
+        ):
+            return []
+        return [f'User: "{u}" -> {s}' for _ts, u, s in self._recent_turns[-2:]]
 
-    def run_task(self, text: str, target_hwnd: int = 0) -> None:
+    def run_task(self, text: str, target_hwnd: int = 0, *, from_vad: bool = False) -> None:
         clean = (text or "").strip()
         if not clean:
+            return
+        norm_preview = self.normalize_english_intent(clean)
+        intent_kind, canned = self.classify_intent(norm_preview, from_vad=from_vad)
+        if intent_kind == "ignore":
+            self.on_log(f"IntentGate ignored: {clean!r}")
+            return
+        if intent_kind == "stop":
+            self.stop_current("stopped by voice")
+            self.on_step("Stopped", "done", 0.0)
+            self.on_state("paused", "Stopped")
+            self.on_task_done("stopped", canned)
+            return
+        if intent_kind == "chat":
+            self.on_say(canned)
+            self.on_step(canned, "done", 0.0)
+            self.on_state("done", "Done")
+            self.on_task_done("done", canned)
             return
         # Signal any active run to stop immediately; _run_task_serialized awaits
         # self._run_lock so the previous run's acting.lock is 100% released first.
         self.stop_current("replaced by new request")
-        self._current_future = asyncio.run_coroutine_threadsafe(
+        fut = asyncio.run_coroutine_threadsafe(
             self._run_task_serialized(clean, target_hwnd), self._loop
         )
+        fut.add_done_callback(self._log_future_exception)
+        self._current_future = fut
+
+    def _log_future_exception(self, fut) -> None:
+        try:
+            exc = fut.exception()
+            if exc is not None:
+                self.on_log(f"Task exception: {type(exc).__name__}: {exc}")
+        except Exception:
+            pass
 
     async def _run_task_serialized(self, task_text: str, target_hwnd: int = 0) -> None:
         if self._run_lock is None:
             self._run_lock = asyncio.Lock()
         async with self._run_lock:
-            await self._run_task_async(task_text, target_hwnd=target_hwnd)
+            try:
+                await self._run_task_async(task_text, target_hwnd=target_hwnd)
+            finally:
+                self._busy = False
 
     @staticmethod
     def normalize_english_intent(task_text: str) -> str:
@@ -687,12 +823,22 @@ class FreeDiveEngine:
             (r"\byou\s+tube\b", "YouTube"),
             (r"\bnote\s+pad\b", "Notepad"),
             (r"\bmicrosoft\s+world\b", "Microsoft Word"),
+            (r"\btrading\s+(?:you|view)\b", "TradingView"),
             (r"\blisterface\b", "MrBeast"),
             (r"\bmister\s+beast\b", "MrBeast"),
             (r"\b(?:3\s*dive|tree\s*dive|free\s*dive)\b", "FreeDive"),
             (r"\bopen\s+(?:a\s+)?new\s+job\b", "open a new tab"),
             (r"\bset\s+of\s+your\s+home\b", "instead of Yahoo"),
             (r"\bsomewhere\s+about\b", "summary about"),
+            (
+                r"\boften\b(?=\s+(?:youtube|google|chrome|notepad|word|excel|settings|tradingview|discord|spotify|a\s+new\s+tab|the\b))",
+                "open",
+            ),
+            (r"^\s*turn\s+(?:you|it)\s+up\b", "turn up volume"),
+            (
+                r"^\s*up\s+in\s+(google\s+chrome|chrome|youtube|notepad|word|excel|discord|spotify|settings)\b",
+                r"open \1",
+            ),
         ]:
             norm_task = _re.sub(pat, rep, norm_task, flags=_re.I)
         return norm_task
@@ -713,15 +859,16 @@ class FreeDiveEngine:
 
         norm_task = self.normalize_english_intent(task_text)
 
-        # Strip casual conversational fillers for Tier 0 single-action matching
+        # Strip casual conversational fillers (leading AND trailing politeness) for Tier 0 single-action matching
         clean_cmd = _re.sub(
             r"^(?:(?:okay|ok|alright|so|well|now|um|uh|hey|hi|please|freefall|freedive)[,\s]+|"
             r"(?:can\s+you|could\s+you|would\s+you|and\s+you|i\s+want\s+(?:you\s+)?to|just)\s+|"
-            r"i\s+(?=(?:open|play|click|press|scroll|search|zoom|type|start|launch)\b))+",
+            r"i\s+(?=(?:open|play|click|press|scroll|search|zoom|type|start|launch|close)\b))+",
             "",
             norm_task,
             flags=_re.I,
         ).rstrip("?.!").strip()
+        clean_cmd = _re.sub(r"(?:,\s*|\s+)(?:please|thanks|thank\s+you|buddy|bro)$", "", clean_cmd, flags=_re.I).strip()
 
         # Check continuous Screen Monitoring / Watch commands FIRST ("watch my screen...", "tell me when...", "stop watching")
         if _re.match(r"^(?:stop|cancel|end|turn\s+off)\s+(?:watching|monitoring|the\s+watch|the\s+monitor)\b", clean_cmd, _re.I):
@@ -894,8 +1041,148 @@ class FreeDiveEngine:
                 self._busy = False
                 return
 
-        # 0. FAST EXACT UIA & INSTANT APP/SITE LAUNCH PATH (0.1–0.3s)
-        # 00. Direct YouTube / Google search shortcut ("go on YouTube and search X", "search YouTube for X")
+        # 0. FAST EXACT UIA & INSTANT APP/SITE/MEDIA/WINDOW LAUNCH PATH (0.05–0.8s)
+        # 00a. System Audio Volume & Mute fast-lane (0.05s — real VK_VOLUME_UP/DOWN/MUTE, NEVER PowerShell Get-Volume!)
+        if not guide:
+            m_vol_up = _re.match(
+                r"^(?:(?:turn|put)\s+(?:the\s+)?volume\s+up|(?:turn|bring)\s+up\s+(?:the\s+)?volume|"
+                r"(?:increase|raise)\s+(?:the\s+)?volume|volume\s+up|louder)(?:\s+(?:in\s+.+))?$",
+                clean_cmd,
+                _re.I,
+            )
+            m_vol_dn = _re.match(
+                r"^(?:(?:turn|put)\s+(?:the\s+)?volume\s+down|(?:turn|bring)\s+down\s+(?:the\s+)?volume|"
+                r"(?:decrease|lower)\s+(?:the\s+)?volume|volume\s+down|quieter)(?:\s+(?:in\s+.+))?$",
+                clean_cmd,
+                _re.I,
+            )
+            m_vol_mute = _re.match(
+                r"^(?:mute|unmute)(?:\s+(?:the\s+|my\s+)?(?:volume|sound|audio|pc|computer|speakers))?$",
+                clean_cmd,
+                _re.I,
+            )
+            if m_vol_up or m_vol_dn or m_vol_mute:
+                key_name = "volumeup" if m_vol_up else ("volumedown" if m_vol_dn else "mute")
+                reps = 1 if m_vol_mute else 5
+                msg = "Turned volume up." if m_vol_up else ("Turned volume down." if m_vol_dn else "Toggled mute.")
+                if live:
+                    exec_backend = make_input_backend(True)
+                    for _ in range(reps):
+                        exec_backend.press([key_name])
+                        await asyncio.sleep(0.02)
+                self._record_recent(norm_task, msg)
+                self.on_step(msg if live else f"{msg} (dry-run)", "done", 0.05)
+                if live and not m_vol_mute:
+                    self.on_say(msg)
+                self.on_state("done", "Done")
+                self.on_task_done("done", msg)
+                self._busy = False
+                return
+
+        # 00b. Instant YouTube Play-First-Video fast-lane (~0.8s — actually plays the top video instead of stopping on search!)
+        m_yt_play = _re.match(
+            r"^(?:(?:play|watch|put\s+on|listen\s+to)\s+(?:(?:a\s+)?(?:song|video|music)\s+(?:for|by|of)\s+)?(.+?)\s+(?:on\s+)?youtube|"
+            r"(?:(?:go\s+(?:on|to)|open)\s+youtube\s+(?:and\s+)?|(?:search|find)\s+(?:in\s+(?:the\s+)?search\s+of\s+|on\s+)?youtube\s+(?:for\s+)?)(.+?)\s+(?:and|then)\s+(?:play|watch|click|open)\s+(?:the\s+)?(?:first|top|1st)\b.*)$",
+            clean_cmd,
+            _re.I,
+        )
+        if m_yt_play and not guide:
+            yt_play_q = (m_yt_play.group(1) or m_yt_play.group(2) or "").replace('"', "").replace("'", "").strip(" ,.")
+            if yt_play_q:
+                from .win_helpers import open_url_in_chrome, resolve_youtube_first_video
+
+                if live:
+                    watch_url = await asyncio.to_thread(resolve_youtube_first_video, yt_play_q)
+                    await asyncio.to_thread(open_url_in_chrome, watch_url)
+                msg = f'Playing "{yt_play_q}" on YouTube.'
+                self._record_recent(norm_task, msg)
+                self.on_step(msg if live else f'Would play "{yt_play_q}" on YouTube (dry-run)', "done", 0.35)
+                if live:
+                    self.on_say(msg)
+                self.on_state("done", "Done")
+                self.on_task_done("done", msg)
+                self._busy = False
+                return
+
+        # 00c. Instant "Open/Add a new tab and open <site>" fast-lane (~0.1s — runs BEFORE complex_task!)
+        m_nt_site = _re.match(
+            r"^(?:(?:open|add|create|make|start)\s+(?:a\s+)?new\s+tab\s+(?:and\s+)?(?:open|go\s+(?:to|on)|visit|load)\s+(.+?)(?:\s+in\s+it)?|"
+            r"(?:open|go\s+(?:to|on)|visit|load)\s+(.+?)\s+in\s+(?:a\s+)?new\s+tab)$",
+            clean_cmd,
+            _re.I,
+        )
+        if m_nt_site and not guide:
+            dest_site = (m_nt_site.group(1) or m_nt_site.group(2) or "").strip(" \"'.")
+            if dest_site and len(dest_site.split()) <= 4:
+                if live:
+                    ok_nt, _k_nt, lbl_nt = await asyncio.to_thread(open_target, dest_site)
+                    if not ok_nt:
+                        from urllib.parse import quote_plus
+                        from .win_helpers import open_url_in_chrome
+
+                        await asyncio.to_thread(open_url_in_chrome, f"https://www.google.com/search?q={quote_plus(dest_site)}")
+                        lbl_nt = dest_site
+                else:
+                    lbl_nt = dest_site
+                msg = f'Opened {lbl_nt} in a new tab.'
+                self._record_recent(norm_task, msg)
+                self.on_step(msg if live else f"{msg} (dry-run)", "done", 0.1)
+                if live:
+                    self.on_say(msg)
+                self.on_state("done", "Done")
+                self.on_task_done("done", msg)
+                self._busy = False
+                return
+
+        # 00d. Instant Close All Browser Tabs / Close Specific App or Tab fast-lane (0.1s — clean WM_CLOSE!)
+        if not guide:
+            m_close_all = _re.match(
+                r"^close\s+all(?:\s+the)?\s+tabs(?:\s+in\s+(?:google\s+)?(chrome|edge|firefox|brave|browser))?$",
+                clean_cmd,
+                _re.I,
+            )
+            if m_close_all:
+                browser_nm = (m_close_all.group(1) or "chrome").strip()
+                if live:
+                    from .uia_bridge import close_all_browser_tabs
+
+                    ok_ca, msg = await asyncio.to_thread(close_all_browser_tabs, browser_nm)
+                else:
+                    ok_ca, msg = True, f"Would close all tabs in {browser_nm.title()} (dry-run)"
+                self._record_recent(norm_task, msg)
+                self.on_step(msg, "done" if ok_ca else "error", 0.1)
+                if live:
+                    self.on_say(msg)
+                self.on_state("done", "Done")
+                self.on_task_done("done", msg)
+                self._busy = False
+                return
+
+            m_close_app = _re.match(
+                r"^close\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|window|program|tab))?$",
+                clean_cmd,
+                _re.I,
+            )
+            if m_close_app:
+                c_tgt = m_close_app.group(1).strip(" \"'.")
+                if c_tgt and c_tgt.lower() not in ("this", "current", "tab", "this tab", "current tab", "all tabs", "all the tabs"):
+                    if live:
+                        from .uia_bridge import close_window_or_tab
+
+                        ok_cl, msg = await asyncio.to_thread(close_window_or_tab, c_tgt)
+                    else:
+                        ok_cl, msg = True, f'Would close "{c_tgt}" (dry-run)'
+                    if ok_cl:
+                        self._record_recent(norm_task, msg)
+                        self.on_step(msg, "done", 0.1)
+                        if live:
+                            self.on_say(msg)
+                        self.on_state("done", "Done")
+                        self.on_task_done("done", msg)
+                        self._busy = False
+                        return
+
+        # 00e. Direct YouTube search shortcut ("go on YouTube and search X", "search YouTube for X")
         m_yt_q = _re.match(
             r"^(?:(?:go\s+(?:on|to)|open)\s+youtube\s+(?:and\s+)?(?:search(?:\s+for)?|look\s+(?:up|for)|find)\s+|"
             r"(?:search|find)\s+(?:on\s+)?youtube\s+(?:for\s+)?)(.+)$",
@@ -926,7 +1213,7 @@ class FreeDiveEngine:
         if not guide and not complex_task:
             # 0a0. Instant browser/window navigation hotkeys (0.05s, zero LLM & zero app scan!)
             _INSTANT_HOTKEYS = [
-                (r"^(?:open\s+(?:a\s+)?)?new\s+tab$", ("ctrl", "t"), "Opened a new tab."),
+                (r"^(?:(?:open|add|create)\s+(?:a\s+)?)?new\s+tab$", ("ctrl", "t"), "Opened a new tab."),
                 (r"^close\s+(?:this\s+|the\s+|current\s+)?tab$", ("ctrl", "w"), "Closed the tab."),
                 (r"^reopen\s+(?:the\s+)?(?:last\s+|closed\s+)?tab$", ("ctrl", "shift", "t"), "Reopened the closed tab."),
                 (r"^(?:refresh|reload)(?:\s+(?:the\s+|this\s+)?page)?$", ("ctrl", "r"), "Refreshed the page."),
@@ -950,14 +1237,15 @@ class FreeDiveEngine:
                     self._busy = False
                     return
 
-            # 0a. Instant single app/site open: "Google Chrome", "open Epic Games", "start Antigravity", "google.com"
-            m_open = _re.match(r"^(?:(?:open|launch|start|run|go\s+to|visit)(?:\s+up)?\s+)?(.+)$", clean_cmd, _re.I)
+            # 0a. Instant single app/site open: "Google Chrome", "open Epic Games", "open a dialer", "open sound settings"
+            m_open = _re.match(r"^(?:(?:open|launch|start|run|go\s+to|visit)(?:\s+up)?\s+)?(?:(?:a|an|the|my)\s+)?(.+)$", clean_cmd, _re.I)
             cand = (m_open.group(1).strip() if m_open else "").strip("\"'")
             explicit_open = bool(_re.match(r"^(?:open|launch|start|run|go\s+to|visit)\b", clean_cmd, _re.I))
             if cand and len(cand.split()) <= 4 and (explicit_open or "." in cand or cand.lower() in (
                 "google chrome", "chrome", "youtube", "google", "notepad", "calculator", "spotify",
                 "discord", "steam", "epic games", "antigravity", "vs code", "vscode", "edge",
-                "settings", "terminal", "file explorer", "explorer", "whatsapp", "gmail", "github", "chatgpt", "gemini",
+                "settings", "sound settings", "display settings", "terminal", "file explorer", "explorer",
+                "whatsapp", "gmail", "github", "chatgpt", "gemini", "tradingview",
                 "word", "microsoft word", "excel", "microsoft excel", "powerpoint", "microsoft powerpoint", "outlook", "teams",
             )):
                 from .win_helpers import _DOMAIN_RE, find_installed_app
@@ -965,7 +1253,7 @@ class FreeDiveEngine:
                 cl = cand.lower()
                 is_known = (
                     bool(_DOMAIN_RE.match(cand))
-                    or cl.startswith(("http://", "https://"))
+                    or cl.startswith(("http://", "https://", "chrome://", "ms-settings:", "tel:", "ms-phone:"))
                     or await asyncio.to_thread(find_installed_app, cand)
                 )
                 if is_known:
@@ -1025,7 +1313,7 @@ class FreeDiveEngine:
                 r"(?:can\s+you|could\s+you|i\s+want\s+(?:you\s+)?to|just)\s+|"
                 r"i\s+(?=(?:open|play|click|press|scroll|search|zoom|type)\b))+",
                 "",
-                task_text.strip(),
+                norm_task,
                 flags=_re.I,
             ).rstrip("?.!").strip()
 
@@ -1146,8 +1434,8 @@ class FreeDiveEngine:
                         disp_y=disp.y,
                         disp_w=disp.width_pt,
                         disp_h=disp.height_pt,
-                        limit=48,
-                        budget_s=0.55,
+                        limit=64,
+                        budget_s=0.70,
                     )
                     win_title = ctx.window_title
                     win_hwnd = 0
@@ -1166,8 +1454,12 @@ class FreeDiveEngine:
                 return None, "", 0, ScreenContext()
 
             model_name = self.settings.provider.split(":", 1)[1].strip()
-            recent_ctx = self._get_recent_context()
-            recent_act = self._watcher.recent_activity(limit=5)
+            recent_ctx = self._get_recent_context(norm_task)
+            recent_act = (
+                self._watcher.recent_activity(limit=4)
+                if _re.search(r"\b(?:recent|earlier|before|previous|last\s+window|back\s+to|other\s+window)\b", norm_task, _re.I)
+                else []
+            )
             spoke_during_run = False
 
             def _tracked_say(txt: str) -> None:
@@ -1410,7 +1702,7 @@ class FreeDiveEngine:
                 r"(?:can\s+you|could\s+you|i\s+want\s+(?:you\s+)?to|just)\s+|"
                 r"i\s+(?=(?:open|play|click|press|scroll|search|zoom|type)\b))+",
                 "",
-                task_text.strip(),
+                norm_task,
                 flags=_re.I,
             ).rstrip("?.!").strip()
             intent = None if guide else instant.match(

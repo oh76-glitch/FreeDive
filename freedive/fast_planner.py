@@ -39,8 +39,22 @@ from .app_finder import APP_FINDER
 from .config_store import LANGUAGE_NAMES
 from .gemini_bridge import ask_gemini_app
 from .office_tools import add_calendar_event, create_excel_spreadsheet, create_word_document
-from .uia_bridge import bg_scroll_point, focus_window_by_name, list_open_windows, snapshot_elements
-from .win_helpers import copy_to_clipboard, focus_hwnd, get_foreground_hwnd, open_target
+from .uia_bridge import (
+    bg_scroll_point,
+    close_all_browser_tabs,
+    close_window_or_tab,
+    focus_window_by_name,
+    list_open_windows,
+    snapshot_elements,
+)
+from .win_helpers import (
+    copy_to_clipboard,
+    focus_hwnd,
+    get_foreground_hwnd,
+    open_target,
+    open_url_in_chrome,
+    resolve_youtube_first_video,
+)
 
 _DANGEROUS_PS_RE = re.compile(
     r"\b(?:rm\s+-rf|remove-item\b.*-recurse|format-|clear-disk|stop-computer|restart-computer|"
@@ -118,24 +132,30 @@ def _is_own_window(hwnd: int) -> bool:
 
 # --- Task Complexity Detector ---
 _SEQ_RE = re.compile(
-    r"\b(?:and\s+then|after\s+that|then|next|finally|followed\s+by|once\s+it|when\s+it|before\s+you)\b",
+    r"\b(?:and\s+then|after\s+that|then|next\s+step|finally|followed\s+by|once\s+it|when\s+it|before\s+you)\b",
     re.I,
 )
 _ACTION_VERB_RE = re.compile(
     r"\b(?:open|launch|start|go\s+to|navigate|search|find|look\s+for|look\s+up|watch|browse|pick|"
     r"click|press|select|play|pause|type|write|draft|save|copy|paste|download|upload|close|switch|"
     r"scroll|compare|summarize|create|make|send|reply|fill|rename|delete|move|check|turn\s+on|turn\s+off|"
-    r"enable|disable|export)\b",
+    r"enable|disable|export|have|put|add|keep|schedule|set|change|listen)\b",
     re.I,
 )
 _COMPLEX_KEYWORD_RE = re.compile(
     r"\b(?:compare|summarize|research|step\s+by\s+step|workflow|multi[- ]step|and\s+save|"
     r"and\s+send|and\s+play|and\s+open|and\s+click|and\s+search|and\s+look\s+for|and\s+find|"
     r"and\s+watch|and\s+type|and\s+write|and\s+copy|and\s+summarize|and\s+tell\s+me|"
+    r"and\s+(?:have|put|keep|add|show|set)\b|"
+    r"(?:two|three|multiple|both|separate|different)\s+tabs?|"
+    r"(?:play|watch|listen\s+to|put\s+on)\b.+\b(?:on\s+youtube|youtube|video|song|music|episode)|"
+    r"(?:add|schedule)\s+(?:a|an|the|my)\b|"
     r"write\s+a\b|draft\s+a\b|fill\s+out|set\s+up|change\s+(?:the\s+)?settings?|settings?\s+(?:of|in|for)|"
     r"make\s+(?:the\s+)?default|set\s+.+\s+as\s+default|default\s+search\s+engine|configure)\b",
     re.I,
 )
+
+
 def is_complex_task(task_text: str) -> bool:
     """Return True when a request requires multi-step planning instead of a single 1-shot shortcut."""
     t = (task_text or "").strip()
@@ -154,6 +174,31 @@ def is_complex_task(task_text: str) -> bool:
     return False
 
 
+_POST_OPEN_INTENT_RE = re.compile(
+    r"\b(?:play|watch|listen|put\s+on|tabs?|two|both|separate|different|add|schedule|create|make|"
+    r"write|draft|budget|spreadsheet|excel|word\s+doc|change|set|default|settings?\s+of|click|close)\b",
+    re.I,
+)
+
+
+def _is_pure_launch_or_search(task_text: str, first_cmd: str) -> bool:
+    """Strict opt-in gate for Turn-1 `simple_done`: NEVER short-circuit playback, multi-tab, or post-open tasks."""
+    t = (task_text or "").strip()
+    cmd_low = (first_cmd or "").strip().lower()
+    if cmd_low.startswith("youtube_play "):
+        return True
+    if cmd_low.startswith(("youtube_search ", "web_search ")):
+        # Only stop after search if the user actually wanted to search/look up — NOT play/watch/start a video!
+        if re.search(r"\b(?:play|watch|listen|start|put\s+on|song|music|episode)\b", t, re.I):
+            return False
+        return bool(re.search(r"\b(?:search|look\s+(?:up|for)|find)\b", t, re.I))
+    if cmd_low.startswith("open "):
+        if _POST_OPEN_INTENT_RE.search(t) or re.search(r"\band\b", t, re.I):
+            return False
+        return True
+    return False
+
+
 # --- Prompts (constant prefixes -> 100% Ollama KV-cache hits!) ---
 
 DECOMPOSER_SYSTEM_PROMPT = """Break a Windows task into 2 to 4 short numbered steps (1. ..., 2. ...). No markdown or prose.
@@ -161,79 +206,58 @@ Rules:
 - Read Current Screen Context (Window, URL/File, Open tabs, Visible text) FIRST to understand what the user is looking at!
 - For Chrome settings, ALWAYS make Step 1: `Open chrome://settings/search` (for search engine) or `Open chrome://settings` (NEVER "Click three-dot menu").
 - For Windows settings, make Step 1: `Open ms-settings:<page>`.
+- For playing a specific song/video on YouTube, use `youtube_play "<query>"` directly in Step 1.
 - For creating rich Word documents, Excel spreadsheets, or Calendar events, use `gemini_doc`, `gemini_excel`, `gemini_write`, or `add_calendar` directly in Step 1 (NEVER open Word/Excel manually!).
 - For searching YouTube or Google, write "Search YouTube for <query>" or "Search Google for <query>" in 1 step.
 - Only include steps the user actually asked for."""
 
-UIA_SYSTEM_PROMPT = """You are FreeDive — a sharp, witty, confident Windows AI co-pilot (like JARVIS + Skydive). You ALWAYS read what is currently on screen (Window, Current URL/File, Open tabs, Visible on screen, UI) to understand what the user is trying to do.
-Voice & personality: crisp, natural, friendly, proactive, never robotic; own any hiccup honestly and fix it fast.
-Always start with ONE concise `think:` line (max 14 words) explaining what you see on screen and what the user wants, then emit 1 command (or an atomic focus->type->enter chain or same-window keyboard sequence). No markdown.
+UIA_SYSTEM_PROMPT = """You are FreeDive — a sharp, witty, confident Windows AI co-pilot (like JARVIS + Skydive). Always read Screen Context (Window, Current URL/File, Open tabs, Visible on screen, UI) first.
+Always start with ONE concise `think:` line (max 14 words), then emit 1 command on its own line (no trailing `(ok)` or chained commands on one line). No markdown.
 
 Commands:
 think: what's on screen + what user wants (max 14 words)
-press #N              (click element #N ONLY if its exact quoted name in UI matches — NO extra words after #N)
-type #N "text"        (type into a page text field #N; NEVER type YouTube searches into Chrome's "Address and search bar" — use `youtube_search`!)
+press #N              (click UI element #N — NO extra words after #N)
+type #N "text"        (type into page field #N; NEVER type YouTube searches into Chrome's address bar!)
 type "text"           (type into currently focused editor/field)
-press KEY             (return, tab, escape, space, k, f, m, c, l, j, left, right, up, down, win+up, win+down, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+left, alt+right, f5, alt+f4)
-repeat N press KEY    (repeat key N times, max 25 — e.g. `repeat 12 press l` skips +2 minutes on YouTube!)
-open "AppFileOrURL"   (autonomously launches ANY Windows app, file, folder, https:// URL, chrome://settings/search, or ms-settings: page!)
-youtube_search "q"    (jump directly to YouTube search results in Chrome in 1 step — ALWAYS prefer this over Chrome's address bar!)
-web_search "q"        (jump directly to Google search results in Chrome in 1 step!)
+press KEY             (return, tab, escape, space, k, f, m, c, l, j, left, right, up, down, volumeup, volumedown, mute, win+up, win+down, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+left, alt+right, f5, alt+f4)
+repeat N press KEY    (repeat key N times, max 25 — e.g. `repeat 12 press l` skips +2 min on YouTube)
+open "AppFileOrURL"   (launches ANY Windows app, file, folder, https:// URL, chrome://settings/search, or ms-settings:sound)
+youtube_play "q"      (finds and directly plays the top YouTube video for "q" in Chrome in 1 step!)
+youtube_search "q"    (opens YouTube search results for "q" in Chrome)
+web_search "q"        (opens Google search results for "q" in Chrome)
 scroll_find "text"    (scroll down until "text" appears)
-focus "WindowName"    (switch to an open window)
-run_ps "command"      (run a safe PowerShell command to read files/paths, inspect system, create files/folders, control volume; output returns next turn!)
-ask_gemini "prompt"   (asks the user's Google Gemini app for smarter answers/research/ideas and speaks the reply!)
-gemini_write "prompt" (asks Google Gemini to write rich text, switches back to the active Word/Notepad/editor window, and pastes it cleanly!)
-gemini_doc "Title" "prompt"    (asks Google Gemini to write a full formatted Word .docx on Desktop and opens it in Word!)
-gemini_excel "Title" "prompt"  (asks Google Gemini to build a clean Excel .xlsx table with formulas on Desktop and opens it in Excel!)
-create_doc "Title" "Body text with \\n paragraphs"   (quick local Word .docx on Desktop)
-create_excel "Title" "Col1,Col2 | val1,val2 | Total,=SUM(B2:B2)"  (quick local Excel .xlsx on Desktop)
-add_calendar "Title" "YYYY-MM-DD HH:MM" 60  (saves .ics event and opens pre-filled Google Calendar event in Chrome!)
-scroll 500 500 0 360  (positive=down, negative=up)
-wait 1000             (wait ms)
-note "fact"           (save fact to Memory)
-say "reply"           (speak/answer user naturally)
-need_vision           (use when you must SEE the pixels: video thumbnails, PDF pages, images, icons, visual questions)
-done "brief feedback" (emit ONLY after you actually completed the goal — NEVER claim done if a previous attempt FAILED!)
-
-Key Windows, Chrome & YouTube shortcuts you know:
-- Chrome settings: `open "chrome://settings/search"` (default search engine), `open "chrome://settings"` (general settings), `open "chrome://extensions"`, `open "chrome://downloads"`.
-- Windows settings: `open "ms-settings:display"`, `open "ms-settings:sound"`, `open "ms-settings:defaultapps"`, `open "ms-settings:bluetooth"`.
-- YouTube/video: `f` = fullscreen, `k` = play/pause, `l` = +10s (`repeat 12 press l` = +2 min!), `j` = -10s, `m` = mute, `c` = captions.
-- Windows: `win+up` = maximize window, `alt+f4` = close window, `ctrl+l` = browser URL bar.
-
-Rules:
-- When the user asks to write an essay, summary, report, email, Word document, Excel sheet, or deep research question (or says "ask Gemini" / "use Gemini"): prefer `gemini_write` (if inside Word/Notepad/email), `gemini_doc` (new Word doc), `gemini_excel` (new Excel), or `ask_gemini` (questions/research) for Gemini-quality output!
-- For Chrome search engine settings, ALWAYS use `open "chrome://settings/search"` (and `add_calendar` for calendar events).
-- ALWAYS use Window, Current URL/File, Open tabs, and Visible on screen to understand ambiguous pronouns ("this", "it", "that file", "switch to YouTube", "summarize this") and repair slight voice-transcription slips!
-- If the user asks about a PDF, image, video, or page content not fully shown in Visible on screen, emit `need_vision` (or `run_ps` to read a local file!) so you actually inspect it instead of guessing.
-- If the user says you didn't do something or a previous step FAILED, DO NOT claim "already done" — actually perform the action now!
-- NEVER repeat anything in "Already completed". Move to the next unfinished step or emit `done "..."`."""
-
-VISION_SYSTEM_PROMPT = """You are FreeDive — a sharp, friendly, confident Windows AI co-pilot using the screenshot (0-1000 grid: 0,0 top-left, 1000,1000 bottom-right).
-Start with ONE short `think:` line (max 14 words), then output ONE command (or `click X Y` -> `type "text"` -> `press return`). No markdown.
-
-Commands:
-think: short reason
-click X Y
-double X Y
-rightclick X Y
-scroll X Y 0 DY    (DY=360 down, DY=-360 up)
-type "text"
-press KEY          (return, tab, escape, space, ctrl+t, ctrl+w, ctrl+l, ctrl+s, ctrl+a, ctrl+c, ctrl+v, alt+f4, backspace)
-press #N           (click numbered UI element #N — no extra words after #N)
-type #N "text"
-open "AppOrURL"
-focus "WindowName"
+focus "WindowOrTab"   (switches to an open browser tab OR app window)
+close "AppOrTab"      (cleanly closes a matching app window or browser tab)
+close_all_tabs        (closes all Google Chrome windows/tabs cleanly)
+run_ps "command"      (safe PowerShell to read files/paths, inspect disk/system, create folders; output returns next turn; NEVER use for audio volume — use `press volumeup`/`volumedown`/`mute`!)
+ask_gemini "prompt"   (asks Google Gemini for smarter answers/research and speaks the reply)
+gemini_write "prompt" (asks Google Gemini to write rich text and pastes it into active editor)
+gemini_doc "Title" "prompt"    (Gemini writes a formatted Word .docx on Desktop and opens it)
+gemini_excel "Title" "prompt"  (Gemini builds an Excel .xlsx with formulas on Desktop and opens it)
+create_doc "Title" "Body with \\n paragraphs"
+create_excel "Title" "Item,Amount | Rent,1200 | Food,400 | Total,=SUM(B2:B3)"
+add_calendar "Title" "YYYY-MM-DD HH:MM" 60
+scroll 500 500 0 360  (X Y DX DY: center=500 500; DY>0 down, DY<0 up)
 wait 1000
 note "fact"
 say "reply"
-done "summary"
+need_vision           (use when you must SEE pixels: video thumbnails, PDF pages, images, unlabelled icons)
+done "brief feedback" (emit ONLY after goal is completed!)
 
 Rules:
-- If the user is chatting or asking a question about the screen, reply ONLY with `say "short factual answer"` then `done "ok"`. Do NOT click or type.
-- NEVER repeat anything in "Already completed". Move to the next unfinished step or emit `done "ok"`.
-- Click visible targets directly (videos, thumbnails, buttons, links)."""
+- Put EACH command on its own line (NEVER write `type "x" press return` on one line!).
+- For playing a song/video on YouTube, prefer `youtube_play "query"`!
+- For Chrome search engine settings, use `open "chrome://settings/search"`. For Windows sound/display settings, use `open "ms-settings:sound"` / `open "ms-settings:display"`.
+- For essays, reports, Word docs, Excel tables, or deep questions, prefer `gemini_write`, `gemini_doc`, `gemini_excel`, or `ask_gemini`.
+- Before acting, check `Open tabs:` and `Already completed:`. If every requested tab/page/app is ALREADY open or completed, emit `done "..."` immediately — NEVER call `focus` just to verify already-open tabs.
+- If the user is just chatting/asking a question, reply ONLY with `say "..."` then `done "ok"`. Do NOT click or type.
+- NEVER repeat anything in `Already completed`. Move to the next unfinished step or emit `done "..."`."""
+
+VISION_ADDENDUM = (
+    "SCREENSHOT ATTACHED (0-1000 grid: 0,0 top-left, 1000,1000 bottom-right). "
+    "You may also emit `click X Y`, `double X Y`, `rightclick X Y` on visible targets (thumbnails, icons, buttons). "
+    "Click the exact visual center of the target."
+)
 
 _GUIDE_SYSTEM_PROMPT = """You guide a user on Windows without clicking. Reply ONLY with command lines on a 0-1000 grid:
 point X Y "label"
@@ -265,8 +289,15 @@ def _cmd_dedup_key(cmd: Command) -> tuple[str, str]:
         txt = str(a.get("text") or "").strip().lower()
         return ("task", f"type:{txt}")
     if v in ("click", "double"):
-        bx = int(a.get("x", 0)) // 12
-        by = int(a.get("y", 0)) // 12
+        # Deduplicate using original 0-1000 grid coords when available so scaling never hides duplicates!
+        src = getattr(cmd, "source", "") or cmd.raw
+        m_src = re.match(r"^(?:click|double|rightclick)\s+(\d+)\s+(\d+)", src, re.I)
+        if m_src:
+            bx = int(m_src.group(1)) // 25
+            by = int(m_src.group(2)) // 25
+        else:
+            bx = int(a.get("x", 0)) // 12
+            by = int(a.get("y", 0)) // 12
         return ("consecutive", f"{v}:{bx},{by}")
     if v in ("el_press", "el_focus"):
         return ("consecutive", f"{v}:{a.get('el')}")
@@ -371,8 +402,64 @@ def _is_need_vision(raw: str) -> bool:
     return s in ("need_vision", "need vision", "use_vision", "vision")
 
 
+def _normalize_quotes(s: str) -> str:
+    return (
+        (s or "")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+
+
+def _strip_status_echo(line: str) -> str:
+    """Strip echoed history status tags like `press #1 (ok)` or `(done)`."""
+    return re.sub(r"\s*\((?:ok|done|err:[^)]*)\)\s*$", "", line, flags=re.I).strip()
+
+
+def _split_inline_commands(raw_line: str) -> list[str]:
+    """Split accidental single-line chained commands like `type \"youtube.com\" press return` or `press #1 \"Win\" alt+f4`."""
+    line = _strip_status_echo(_normalize_quotes(raw_line.strip().strip("`").lstrip("-*• ").strip()))
+    if not line:
+        return []
+    low = line.lower()
+    if low.startswith(("think:", "thought:", "reasoning:", "say ", "done ", "note ", "run_ps ", "ask_gemini ", "gemini_write ", "gemini_doc ", "gemini_excel ", "create_doc ", "create_excel ", "add_calendar ")):
+        return [line]
+    # 1. `type [#N] "text" press return|enter|<key>` -> split cleanly into two commands!
+    m_tc = re.match(
+        r'^(type(?:\s+#\d+)?\s+(?:"[^"]*"|\'[^\']*\'))\s+(press\s+\S+|(?:ctrl|alt|shift|win)\+[a-z0-9]+|return|enter|wait\s+\d+)$',
+        line,
+        re.I,
+    )
+    if m_tc:
+        second = m_tc.group(2).strip()
+        if not second.lower().startswith(("press ", "wait ")):
+            second = f"press {second}"
+        return [m_tc.group(1).strip(), second]
+    # 2. `press|click|focus #N "optional label" <trailing press/combo>` -> split cleanly!
+    m_ec = re.match(
+        r'^(press|click|focus)\s+(#\d+)(?:\s+(?:"[^"]*"|\'[^\']*\'))?\s+(press\s+\S+|(?:ctrl|alt|shift|win)\+[a-z0-9]+|return|enter|wait\s+\d+)$',
+        line,
+        re.I,
+    )
+    if m_ec:
+        second = m_ec.group(3).strip()
+        if not second.lower().startswith(("press ", "wait ")):
+            second = f"press {second}"
+        return [f"{m_ec.group(1).lower()} {m_ec.group(2)}", second]
+    return [line]
+
+
+def _extract_quoted_args(rest: str) -> list[str]:
+    """Extract matched-quote strings so apostrophes inside double quotes (e.g. \"AI's Future\") never break parsing."""
+    args: list[str] = []
+    for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'', rest):
+        args.append(m.group(1) if m.group(1) is not None else (m.group(2) or ""))
+    return args
+
+
 def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
-    line = raw.strip().strip("`").lstrip("-*• ").strip()
+    line = _strip_status_echo(_normalize_quotes(raw.strip().strip("`").lstrip("-*• ").strip()))
     if not line:
         return None
     low = line.lower()
@@ -380,54 +467,95 @@ def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
         return ("think", line.split(":", 1)[1].strip()[:180])
     if low in ("step_done", "step done", "next_step", "next step"):
         return ("step_done", None)
-    m_note = re.match(r'^note\s+["\'](.+)["\']$', line, re.I)
+    if low in ("close_all_tabs", "close all tabs"):
+        return ("close_all_tabs", "chrome")
+    m_note = re.match(r'^note\s+(.+)$', line, re.I)
     if m_note:
-        return ("note", m_note.group(1).strip()[:160])
-    m_focus = re.match(r'^focus\s+["\'](.+)["\']$', line, re.I)
+        qa = _extract_quoted_args(m_note.group(1))
+        if qa:
+            return ("note", qa[0].strip()[:160])
+    m_focus = re.match(r'^focus\s+(.+?)(?:\s+(?:tab|window|app))?$', line, re.I)
     if m_focus:
-        return ("focus", m_focus.group(1).strip()[:80])
-    m_yt = re.match(r'^youtube_search\s+["\'](.+)["\']$', line, re.I)
+        qa = _extract_quoted_args(m_focus.group(1))
+        if qa:
+            return ("focus", qa[0].strip()[:80])
+    m_close = re.match(r'^close\s+(.+?)(?:\s+(?:tab|window|app))?$', line, re.I)
+    if m_close:
+        qa = _extract_quoted_args(m_close.group(1))
+        if qa:
+            return ("close", qa[0].strip()[:80])
+    m_yp = re.match(r'^youtube_play\s+(.+)$', line, re.I)
+    if m_yp:
+        qa = _extract_quoted_args(m_yp.group(1))
+        if qa:
+            return ("youtube_play", qa[0].strip()[:120])
+    m_yt = re.match(r'^youtube_search\s+(.+)$', line, re.I)
     if m_yt:
-        return ("youtube_search", m_yt.group(1).strip()[:120])
-    m_ws = re.match(r'^web_search\s+["\'](.+)["\']$', line, re.I)
+        qa = _extract_quoted_args(m_yt.group(1))
+        if qa:
+            return ("youtube_search", qa[0].strip()[:120])
+    m_ws = re.match(r'^web_search\s+(.+)$', line, re.I)
     if m_ws:
-        return ("web_search", m_ws.group(1).strip()[:120])
-    m_sf = re.match(r'^scroll_find\s+["\'](.+)["\']$', line, re.I)
+        qa = _extract_quoted_args(m_ws.group(1))
+        if qa:
+            return ("web_search", qa[0].strip()[:120])
+    m_sf = re.match(r'^scroll_find\s+(.+)$', line, re.I)
     if m_sf:
-        return ("scroll_find", m_sf.group(1).strip()[:80])
+        qa = _extract_quoted_args(m_sf.group(1))
+        if qa:
+            return ("scroll_find", qa[0].strip()[:80])
     m_rep = re.match(r"^repeat\s+(\d{1,2})\s+(.+)$", line, re.I)
     if m_rep:
         cnt = max(1, min(25, int(m_rep.group(1))))
         return ("repeat", (cnt, m_rep.group(2).strip()))
-    m_ps = re.match(r'^run_ps\s+["\'](.+)["\']$', line, re.I)
+    m_ps = re.match(r'^run_ps\s+(.+)$', line, re.I)
     if m_ps:
-        return ("run_ps", m_ps.group(1).strip()[:300])
-    m_ag = re.match(r'^ask_gemini\s+["\'](.+)["\']$', line, re.I)
+        qa = _extract_quoted_args(m_ps.group(1))
+        if qa:
+            return ("run_ps", qa[0].strip()[:300])
+    m_ag = re.match(r'^ask_gemini\s+(.+)$', line, re.I)
     if m_ag:
-        return ("ask_gemini", m_ag.group(1).strip())
-    m_gw = re.match(r'^gemini_write\s+["\'](.+)["\']$', line, re.I)
+        qa = _extract_quoted_args(m_ag.group(1))
+        if qa:
+            return ("ask_gemini", qa[0].strip())
+    m_gw = re.match(r'^gemini_write\s+(.+)$', line, re.I)
     if m_gw:
-        return ("gemini_write", m_gw.group(1).strip())
-    m_gd = re.match(r'^gemini_doc\s+["\']([^"\']+)["\'](?:\s+["\'](.+)["\'])?$', line, re.I)
+        qa = _extract_quoted_args(m_gw.group(1))
+        if qa:
+            return ("gemini_write", qa[0].strip())
+    m_gd = re.match(r'^gemini_doc\s+(.+)$', line, re.I)
     if m_gd:
-        t_val = m_gd.group(1).strip()
-        p_val = (m_gd.group(2) or t_val).strip()
-        return ("gemini_doc", (t_val[:60], p_val))
-    m_gx = re.match(r'^gemini_excel\s+["\']([^"\']+)["\'](?:\s+["\'](.+)["\'])?$', line, re.I)
+        qa = _extract_quoted_args(m_gd.group(1))
+        if qa:
+            t_val = qa[0].strip()
+            p_val = (qa[1] if len(qa) >= 2 and qa[1].strip() else t_val).strip()
+            return ("gemini_doc", (t_val[:60], p_val))
+    m_gx = re.match(r'^gemini_excel\s+(.+)$', line, re.I)
     if m_gx:
-        t_val = m_gx.group(1).strip()
-        p_val = (m_gx.group(2) or t_val).strip()
-        return ("gemini_excel", (t_val[:60], p_val))
-    m_doc = re.match(r'^create_doc\s+["\']([^"\']+)["\'](?:\s+["\'](.*)["\'])?$', line, re.I)
+        qa = _extract_quoted_args(m_gx.group(1))
+        if qa:
+            t_val = qa[0].strip()
+            p_val = (qa[1] if len(qa) >= 2 and qa[1].strip() else t_val).strip()
+            return ("gemini_excel", (t_val[:60], p_val))
+    m_doc = re.match(r'^create_doc\s+(.+)$', line, re.I)
     if m_doc:
-        return ("create_doc", (m_doc.group(1).strip(), (m_doc.group(2) or "").strip()))
-    m_xls = re.match(r'^create_excel\s+["\']([^"\']+)["\'](?:\s+["\'](.*)["\'])?$', line, re.I)
+        qa = _extract_quoted_args(m_doc.group(1))
+        if qa:
+            return ("create_doc", (qa[0].strip(), (qa[1] if len(qa) >= 2 else "").strip()))
+    m_xls = re.match(r'^create_excel\s+(.+)$', line, re.I)
     if m_xls:
-        return ("create_excel", (m_xls.group(1).strip(), (m_xls.group(2) or "").strip()))
-    m_cal = re.match(r'^add_calendar\s+["\']([^"\']+)["\']\s+["\']([^"\']+)["\'](?:\s+(\d+))?(?:\s+["\']([^"\']*)["\'])?$', line, re.I)
+        qa = _extract_quoted_args(m_xls.group(1))
+        if qa:
+            return ("create_excel", (qa[0].strip(), (qa[1] if len(qa) >= 2 else "").strip()))
+    m_cal = re.match(r'^add_calendar\s+(.+)$', line, re.I)
     if m_cal:
-        mins = int(m_cal.group(3)) if m_cal.group(3) else 60
-        return ("add_calendar", (m_cal.group(1).strip(), m_cal.group(2).strip(), mins, (m_cal.group(4) or "").strip()))
+        rest_cal = m_cal.group(1)
+        qa = _extract_quoted_args(rest_cal)
+        if len(qa) >= 2:
+            m_dur = re.search(r'(?:["\'])\s+(\d{1,3})(?:\s|$)', rest_cal)
+            mins = int(m_dur.group(1)) if m_dur else 60
+            details = qa[2].strip() if len(qa) >= 3 else ""
+            return ("add_calendar", (qa[0].strip(), qa[1].strip(), mins, details))
     m_wait = re.match(r"^(?:wait|sleep)\s+(\d+)(?:\s*ms)?$", line, re.I)
     if m_wait:
         ms = max(100, min(4000, int(m_wait.group(1))))
@@ -438,13 +566,26 @@ def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
 def _normalize_line(
     raw: str, frame_w: int, frame_h: int, table: ElementTable | None, *, last_verb: str = ""
 ) -> Command | None:
-    line = raw.strip().strip("`").lstrip("-*• ").strip()
+    line = _strip_status_echo(_normalize_quotes(raw.strip().strip("`").lstrip("-*• ").strip()))
     if not line:
         return None
-    # Normalize curly/smart quotes from 8B models so parse_line never rejects valid text
-    line = line.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
 
-    # 0. Navigation shorthand aliases (`back`, `forward`, `refresh`, `new_tab`, `close_tab`)
+    # 0. Native Windows/Chrome URI schemes & drive paths in `open "..."`
+    # Bypass freefall.open_links.link_error(), which refuses non-http(s)/mailto schemes!
+    m_open_uri = re.match(r'^open\s+(?:"([^"]+)"|\'([^\']+)\')$', line, re.I)
+    if m_open_uri:
+        target_uri = (m_open_uri.group(1) or m_open_uri.group(2) or "").strip()
+        tl = target_uri.lower()
+        if (
+            tl.startswith((
+                "chrome://", "edge://", "ms-settings:", "ms-phone:", "ms-clock:",
+                "ms-screenclip:", "ms-windows-store:", "tel:", "spotify:", "discord:", "steam:", "whatsapp:",
+            ))
+            or re.match(r"^[a-z]:[\\/]", tl)
+        ):
+            return Command("open", {"text": target_uri}, f'open "{target_uri}"', 0)
+
+    # 0b. Navigation shorthand aliases (`back`, `forward`, `refresh`, `new_tab`, `close_tab`)
     nav_map = {
         "back": "press alt+left",
         "forward": "press alt+right",
@@ -457,10 +598,16 @@ def _normalize_line(
     if line.lower() in nav_map:
         line = nav_map[line.lower()]
 
-    # 1. Strip trailing quoted label after `press #25 "Home"` or `click #8 "Address bar"` (real 4B failure mode!)
+    # 1. Strip trailing quoted label after `press #25 "Home"` or `click #8 "Address bar"`
     m_el_lbl = re.match(r"^(press|click|focus)\s+(#\d+)\s+[\"'].*[\"']$", line, re.I)
     if m_el_lbl:
         line = f"{m_el_lbl.group(1).lower()} {m_el_lbl.group(2)}"
+
+    # 1b. Fix literal placeholder `press KEY up 500` -> `press up`
+    line = re.sub(r"^press\s+key\s+", "press ", line, flags=re.I)
+    m_press_num_tail = re.match(r"^press\s+([a-z0-9_+]+)\s+\d{2,5}$", line, re.I)
+    if m_press_num_tail:
+        line = f"press {m_press_num_tail.group(1).lower()}"
 
     # 2. Fix bare `press` right after `type` -> `press return`
     if line.lower() == "press" and last_verb in ("type", "el_type"):
@@ -508,41 +655,57 @@ def _normalize_line(
     if m_rc:
         line = f"click {m_rc.group(1)} {m_rc.group(2)} right"
 
+    orig_grid_line = line
     parts = line.split()
     verb = parts[0].lower()
     if verb in ("click", "double", "move", "point") and len(parts) >= 3:
         gx, gy = _parse_int_tok(parts[1]), _parse_int_tok(parts[2])
         if gx is not None and gy is not None:
-            px = max(0, min(frame_w - 1, int(gx * frame_w / 1000)))
-            py = max(0, min(frame_h - 1, int(gy * frame_h / 1000)))
+            px = max(0, min(frame_w - 1, round(gx * frame_w / 1000)))
+            py = max(0, min(frame_h - 1, round(gy * frame_h / 1000)))
             rest = " ".join(parts[3:])
             line = f"{verb} {px} {py}" + (f" {rest}" if rest else "")
     elif verb == "scroll" and len(parts) >= 5:
         gx, gy = _parse_int_tok(parts[1]), _parse_int_tok(parts[2])
-        if gx is not None and gy is not None:
-            px = max(0, min(frame_w - 1, int(gx * frame_w / 1000)))
-            py = max(0, min(frame_h - 1, int(gy * frame_h / 1000)))
-            line = f"scroll {px} {py} {parts[3].strip(',')} {parts[4].strip(',')}"
+        dx = _parse_int_tok(parts[3])
+        dy = _parse_int_tok(parts[4])
+        if gx is not None and gy is not None and dx is not None and dy is not None:
+            # Handle malformed negative coords like `scroll -500 0 0 360` -> center of frame, scroll up!
+            if gx < 0 or gy < 0 or gx > 1000 or gy > 1000:
+                if gx < 0 and dy > 0:
+                    dy = -abs(dy)
+                px, py = frame_w // 2, frame_h // 2
+            else:
+                px = max(0, min(frame_w - 1, round(gx * frame_w / 1000)))
+                py = max(0, min(frame_h - 1, round(gy * frame_h / 1000)))
+            line = f"scroll {px} {py} {dx} {dy}"
     elif verb == "circle" and len(parts) >= 4:
         gx, gy, gr = _parse_int_tok(parts[1]), _parse_int_tok(parts[2]), _parse_int_tok(parts[3])
         if gx is not None and gy is not None and gr is not None:
-            px = max(0, min(frame_w - 1, int(gx * frame_w / 1000)))
-            py = max(0, min(frame_h - 1, int(gy * frame_h / 1000)))
-            pr = max(12, int(gr * min(frame_w, frame_h) / 1000))
+            px = max(0, min(frame_w - 1, round(gx * frame_w / 1000)))
+            py = max(0, min(frame_h - 1, round(gy * frame_h / 1000)))
+            pr = max(12, round(gr * min(frame_w, frame_h) / 1000))
             line = f"circle {px} {py} {pr}"
     elif verb in ("arrow", "highlight") and len(parts) >= 5:
         n1, n2, n3, n4 = (_parse_int_tok(parts[i]) for i in (1, 2, 3, 4))
         if None not in (n1, n2, n3, n4):
-            x1 = max(0, min(frame_w - 1, int(n1 * frame_w / 1000)))
-            y1 = max(0, min(frame_h - 1, int(n2 * frame_h / 1000)))
-            x2 = max(1, min(frame_w - 1, int(n3 * frame_w / 1000)))
-            y2 = max(1, min(frame_h - 1, int(n4 * frame_h / 1000)))
+            x1 = max(0, min(frame_w - 1, round(n1 * frame_w / 1000)))
+            y1 = max(0, min(frame_h - 1, round(n2 * frame_h / 1000)))
+            x2 = max(1, min(frame_w - 1, round(n3 * frame_w / 1000)))
+            y2 = max(1, min(frame_h - 1, round(n4 * frame_h / 1000)))
             line = f"{verb} {x1} {y1} {x2} {y2}"
     elif verb == "press" and len(parts) == 2 and parts[1].lower() == "enter":
         line = "press return"
 
     parsed = parse_line(line, width=frame_w, height=frame_h, elements=table)
-    return parsed if isinstance(parsed, Command) else None
+    if isinstance(parsed, Command):
+        if orig_grid_line != line:
+            try:
+                parsed.source = orig_grid_line
+            except Exception:
+                pass
+        return parsed
+    return None
 
 
 def _compact_ui_lines(table: ElementTable, limit: int = 36) -> str:
@@ -619,7 +782,7 @@ class FastOllamaPlanner:
             "model": model,
             "stream": False,
             "keep_alive": "60m",
-            "options": {"temperature": 0.0, "num_predict": 95},
+            "options": {"temperature": 0.0, "num_predict": 95, "num_ctx": 3072},
             "messages": [
                 {"role": "system", "content": DECOMPOSER_SYSTEM_PROMPT},
                 {"role": "user", "content": "\n".join(parts)},
@@ -677,6 +840,7 @@ class FastOllamaPlanner:
             "options": {
                 "temperature": 0.0 if b64_img is None else 0.1,
                 "num_predict": 260 if b64_img is None else 160,
+                "num_ctx": 3072,
             },
             "messages": [
                 {"role": "system", "content": sys_prompt},
@@ -795,11 +959,78 @@ class FastOllamaPlanner:
                     if on_step:
                         on_step(f'Scrolled for "{str(val)[:24]}" ({status_str})', "done", time.perf_counter() - t_sf)
                     return True
+                if kind == "youtube_play":
+                    if acted:
+                        return True
+                    q = str(val).strip()
+                    ypkey = f"youtube_play:{q.lower()}"
+                    if ypkey in seen_task_keys:
+                        duplicate_blocked.append(f'youtube_play "{q}"')
+                        return False
+                    t_yp = time.perf_counter()
+                    if live:
+                        watch_url = await asyncio.to_thread(resolve_youtube_first_video, q)
+                        await asyncio.to_thread(open_url_in_chrome, watch_url)
+                        new_fg = await _wait_for_opened_window(cur_target_hwnd, "YouTube", timeout_s=2.0)
+                        if new_fg:
+                            retarget_hwnd = new_fg
+                    acted = True
+                    last_verb = "open"
+                    last_summary = f'Playing "{q}" on YouTube.'
+                    turn_cmds.append(f'youtube_play "{q}"')
+                    seen_task_keys.add(ypkey)
+                    turn_keys.add(ypkey)
+                    history.append(f'Turn {turn}: youtube_play "{q}" (ok)')
+                    if on_step:
+                        on_step(f'Playing "{q[:30]}" on YouTube' + ("" if live else " (dry-run)"), "done", time.perf_counter() - t_yp)
+                    return True
+                if kind == "close":
+                    if acted:
+                        return True
+                    ckey = f"close:{str(val).lower()}"
+                    if ckey in seen_task_keys:
+                        duplicate_blocked.append(f'close "{val}"')
+                        return False
+                    t_cl = time.perf_counter()
+                    if live:
+                        ok_cl, msg_cl = await asyncio.to_thread(close_window_or_tab, str(val))
+                    else:
+                        ok_cl, msg_cl = True, f'Would close "{val}" (dry-run)'
+                    if ok_cl:
+                        acted = True
+                        last_verb = "close"
+                        last_summary = msg_cl
+                        turn_cmds.append(f'close "{val}"')
+                        seen_task_keys.add(ckey)
+                        turn_keys.add(ckey)
+                        history.append(f'Turn {turn}: close "{val}" (ok)')
+                        if on_step:
+                            on_step(msg_cl[:44], "done", time.perf_counter() - t_cl)
+                        return True
+                    history.append(f'Turn {turn}: close "{val}" (err: {msg_cl})')
+                    last_had_error = True
+                    return False
+                if kind == "close_all_tabs":
+                    if acted:
+                        return True
+                    t_ca = time.perf_counter()
+                    if live:
+                        ok_ca, msg_ca = await asyncio.to_thread(close_all_browser_tabs, str(val))
+                    else:
+                        ok_ca, msg_ca = True, "Would close all Chrome tabs (dry-run)"
+                    acted = True
+                    last_verb = "close"
+                    last_summary = msg_ca
+                    turn_cmds.append("close_all_tabs")
+                    history.append(f"Turn {turn}: close_all_tabs ({'ok' if ok_ca else 'err: ' + msg_ca})")
+                    if on_step:
+                        on_step(msg_ca[:44], "done" if ok_ca else "error", time.perf_counter() - t_ca)
+                    return True
                 if kind == "focus":
                     if acted:
                         return True
                     fkey = f"focus:{str(val).lower()}"
-                    if fkey in last_turn_keys:
+                    if fkey in last_turn_keys or fkey in seen_task_keys:
                         duplicate_blocked.append(f'focus "{val}"')
                         return False
                     t_f = time.perf_counter()
@@ -814,6 +1045,7 @@ class FastOllamaPlanner:
                         last_verb = "focus"
                         turn_cmds.append(f'focus "{title}"')
                         turn_keys.add(fkey)
+                        seen_task_keys.add(fkey)
                         history.append(f'Turn {turn}: focus "{title}" (ok)')
                         if on_step:
                             lbl = f'Switched to "{title[:30]}"' + ("" if live else " (dry-run)")
@@ -1074,6 +1306,11 @@ class FastOllamaPlanner:
                 saw_done = True
                 return True
 
+            # Never allow blind coordinate clicks in text-only Stage 1 (prevents double-scaled phantom clicks!)
+            if b64_img is None and cmd.verb in ("click", "double", "move"):
+                need_vision = True
+                return True
+
             # ROLE SAFETY GUARD: if `type #N "..."` targets a non-text element (e.g. Word page/ribbon button),
             # DON'T throw away the user's text! Convert it to direct `type "..."` into the active document/field
             # when it's prose/content (>20 chars or inside Word/Notepad/Docs), otherwise escalate to Vision.
@@ -1132,8 +1369,9 @@ class FastOllamaPlanner:
 
             res = await executor.execute(cmd, frame)
             last_had_error = bool(res.error)
+            hist_cmd = getattr(cmd, "source", "") or cmd.raw
             turn_cmds.append(cmd.raw)
-            history.append(f"Turn {turn}: {cmd.raw} ({'err: ' + res.error if res.error else 'ok'})")
+            history.append(f"Turn {turn}: {hist_cmd} ({'err: ' + res.error if res.error else 'ok'})")
             if not res.error:
                 if scope == "task":
                     seen_task_keys.add(dkey)
@@ -1195,8 +1433,11 @@ class FastOllamaPlanner:
                     stop_now = False
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
-                        if await _handle_line(line):
-                            stop_now = True
+                        for sub_line in _split_inline_commands(line):
+                            if await _handle_line(sub_line):
+                                stop_now = True
+                                break
+                        if stop_now:
                             break
                     if stop_now or need_vision or saw_done or blocked_reason or ev.get("done"):
                         break
@@ -1205,7 +1446,9 @@ class FastOllamaPlanner:
 
         if not need_vision and not saw_done and not blocked_reason and buf.strip() and not killswitch.stopped:
             if not (acted and last_verb in ("open", "focus")):
-                await _handle_line(buf)
+                for sub_line in _split_inline_commands(buf):
+                    if await _handle_line(sub_line):
+                        break
 
         if not self.last_metrics or self.last_metrics.get("turn") != turn or self.last_metrics.get("stage") != stage:
             self.last_metrics = {
@@ -1354,7 +1597,10 @@ class FastOllamaPlanner:
 
             # --- Visual Change Verification (in live mode) ---
             use_vision_this_turn = guide or (turn == 1 and bool(_RETRY_COMPLAINT_RE.search(task_text)))
-            if turn > 1 and prev_sig is not None and live and last_turn_keys:
+            non_visual_last = bool(last_turn_keys) and all(
+                k.startswith(("focus:", "press:ctrl+a", "press:ctrl+c")) for k in last_turn_keys
+            )
+            if turn > 1 and prev_sig is not None and live and last_turn_keys and not non_visual_last:
                 diff = _sig_diff(prev_sig, cur_sig)
                 same_window = (win_title == prev_win_title)
                 if diff < 1.2 and same_window:
@@ -1373,8 +1619,8 @@ class FastOllamaPlanner:
 
             open_wins = await asyncio.to_thread(list_open_windows, 6) if complex_mode else []
 
-            def _build_ctx(ui_limit: int, include_turn: bool = False) -> str:
-                parts: list[str] = [f"Now: {datetime.now().strftime('%Y-%m-%d %H:%M (%A)')}"]
+            def _build_ctx(ui_limit: int, include_turn: bool = False, vision_mode: bool = False) -> str:
+                parts: list[str] = []
                 if screen_ctx is not None:
                     sc_txt = screen_ctx.format_compact()
                     if sc_txt:
@@ -1384,7 +1630,7 @@ class FastOllamaPlanner:
                 if open_wins:
                     parts.append("Open windows: " + ", ".join(t[:32] for _h, t in open_wins))
                 if recent_context:
-                    parts.append("Recent conversation:\n" + "\n".join(recent_context[-2:]))
+                    parts.append("Prior turn reference ONLY (never re-run or close prior items):\n" + "\n".join(recent_context[-2:]))
                 if recent_activity:
                     parts.append("Recent screen activity: " + " -> ".join(recent_activity[-4:]))
                 parts.append(f"Task: {task_text}")
@@ -1396,8 +1642,14 @@ class FastOllamaPlanner:
                     parts.append("Memory: " + " | ".join(notes[-5:]))
                 if table is not None and len(table) > 0 and not guide:
                     parts.append("UI:\n" + _compact_ui_lines(table, limit=ui_limit))
+                elif not guide:
+                    parts.append("UI: (none — use open/focus/youtube_play/shortcuts/say or emit need_vision)")
+                if vision_mode and not guide:
+                    parts.append(VISION_ADDENDUM)
                 if stuck_hint:
                     parts.append(stuck_hint)
+                # Keep dynamic timestamp near the end so the prompt prefix stays KV-cached!
+                parts.append(f"Now: {datetime.now().strftime('%Y-%m-%d %H:%M (%A)')}")
                 if include_turn:
                     parts.append(f"Turn {turn}/{turn_limit}. Start with `think:`, then emit ONE next command (or `done \"ok\"` if finished).")
                 else:
@@ -1406,8 +1658,8 @@ class FastOllamaPlanner:
 
             outcome: dict[str, Any] | None = None
 
-            # --- STAGE 1: Ultra-Fast Text-Only UIA Pass (~0.4-1.2s, ZERO vision encoding!) ---
-            if not use_vision_this_turn and table is not None and len(table) > 0:
+            # --- STAGE 1: Ultra-Fast Text-Only UIA Pass (~0.4-1.2s, ZERO vision encoding — even if UI table is empty!) ---
+            if not use_vision_this_turn:
                 outcome = await self._stream_turn(
                     client=client,
                     model=model,
@@ -1441,15 +1693,15 @@ class FastOllamaPlanner:
                 if outcome.get("need_vision"):
                     outcome = None
 
-            # --- STAGE 2: Fast Streaming Vision Pass (~4.5s on 512px JPEG) ---
+            # --- STAGE 2: Fast Streaming Vision Pass (shares UIA_SYSTEM_PROMPT prefix for Ollama KV-cache reuse!) ---
             if outcome is None:
-                sys_prompt = _GUIDE_SYSTEM_PROMPT if guide else VISION_SYSTEM_PROMPT
+                sys_prompt = _GUIDE_SYSTEM_PROMPT if guide else UIA_SYSTEM_PROMPT
                 b64_img = base64.b64encode(jpeg).decode("ascii")
                 outcome = await self._stream_turn(
                     client=client,
                     model=model,
                     sys_prompt=sys_prompt,
-                    user_prompt=_build_ctx(ui_limit=18, include_turn=True),
+                    user_prompt=_build_ctx(ui_limit=24, include_turn=True, vision_mode=True),
                     b64_img=b64_img,
                     stage="vision",
                     turn=turn,
@@ -1498,13 +1750,13 @@ class FastOllamaPlanner:
                 _trace(f"=== END done summary={last_summary!r} ===")
                 return "done", last_summary or "Done"
 
-            # Simple 1-step open/search commands are ALREADY complete after Turn 1 (ONLY if they succeeded without error!)
+            # Strict opt-in Turn-1 completion: ONLY for pure single-destination opens/searches/youtube_play!
             if (
                 not complex_mode
                 and turn == 1
                 and not outcome.get("had_error")
                 and turn_cmds
-                and turn_cmds[0].startswith(("open ", "youtube_search ", "web_search "))
+                and _is_pure_launch_or_search(task_text, turn_cmds[0])
             ):
                 summary_done = last_summary or f"Done: {turn_cmds[0]}"
                 _trace(f"=== END simple_done summary={summary_done!r} ===")

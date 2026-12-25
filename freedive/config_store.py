@@ -97,8 +97,8 @@ def load_settings() -> AppSettings:
             s = AppSettings(**filtered)
             # Enforce English-only mode for maximum speech & AI accuracy
             s.stt_language = "en"
-            # Auto-upgrade the broken thinking-only tag to the fast non-thinking instruct variant
-            if s.provider.strip() == "ollama:qwen3-vl:4b":
+            # Auto-upgrade broken thinking-only tags to the fast non-thinking instruct variant
+            if s.provider.strip() in ("ollama:qwen3-vl:4b", "ollama:qwen3-vl:8b"):
                 s.provider = "ollama:qwen3-vl:8b-instruct"
                 save_settings(s)
             s.apply_env()
@@ -112,5 +112,7 @@ def load_settings() -> AppSettings:
 
 def save_settings(settings: AppSettings) -> None:
     SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SETTINGS_PATH.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
+    tmp_path = SETTINGS_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
+    os.replace(tmp_path, SETTINGS_PATH)
     settings.apply_env()

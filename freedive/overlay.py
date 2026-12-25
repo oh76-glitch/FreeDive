@@ -282,18 +282,24 @@ class GuideInkOverlay:
         self.win.attributes("-topmost", True)
         self.win.attributes("-transparentcolor", TRANS_KEY)
         self.win.configure(bg=TRANS_KEY)
-        sw = root.winfo_screenwidth()
-        sh = root.winfo_screenheight()
-        self.win.geometry(f"{sw}x{sh}+0+0")
+        import ctypes
+
+        u32 = ctypes.windll.user32
+        self._vx = int(u32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        self._vy = int(u32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        sw = int(u32.GetSystemMetrics(78)) or root.winfo_screenwidth()
+        sh = int(u32.GetSystemMetrics(79)) or root.winfo_screenheight()
+        self.win.geometry(f"{sw}x{sh}+{self._vx}+{self._vy}")
 
         self.canvas = tk.Canvas(self.win, width=sw, height=sh, bg=TRANS_KEY, highlightthickness=0, bd=0)
         self.canvas.pack()
 
         self.win.update_idletasks()
-        import ctypes
-
         hwnd = self.win.winfo_id()
-        top_hwnd = ctypes.windll.user32.GetParent(hwnd) or hwnd
+        top_hwnd = u32.GetParent(hwnd) or hwnd
+        if self._vx < 0 or self._vy < 0:
+            # Ensure Win32 places window accurately on negative-coordinate secondary monitors
+            u32.SetWindowPos(top_hwnd, -1, self._vx, self._vy, sw, sh, 0x0010)
         make_click_through(top_hwnd, click_through=True, tool_window=True)
         exclude_from_capture(top_hwnd)
         self.win.withdraw()
@@ -305,6 +311,7 @@ class GuideInkOverlay:
 
     def draw_point(self, x: float, y: float, label: str = "") -> None:
         self.win.deiconify()
+        x, y = x - self._vx, y - self._vy
         r = 16
         self.canvas.create_oval(x - r, y - r, x + r, y + r, outline=CORAL, width=3)
         self.canvas.create_oval(x - 5, y - 5, x + 5, y + 5, fill=CORAL, outline="#FFFFFF", width=1.5)
@@ -319,19 +326,23 @@ class GuideInkOverlay:
 
     def draw_circle(self, x: float, y: float, r: float) -> None:
         self.win.deiconify()
+        x, y = x - self._vx, y - self._vy
         self.canvas.create_oval(x - r, y - r, x + r, y + r, outline=CORAL, width=4)
 
     def draw_highlight(self, x: float, y: float, w: float, h: float) -> None:
         self.win.deiconify()
+        x, y = x - self._vx, y - self._vy
         self.canvas.create_rectangle(x, y, x + w, y + h, outline=AMBER, width=4)
 
     def draw_arrow(self, x1: float, y1: float, x2: float, y2: float) -> None:
         self.win.deiconify()
+        x1, y1, x2, y2 = x1 - self._vx, y1 - self._vy, x2 - self._vx, y2 - self._vy
         self.canvas.create_line(x1, y1, x2, y2, fill=CORAL, width=4, arrow=tk.LAST, arrowshape=(14, 18, 6))
 
     def draw_flight_trail(self, x1: float, y1: float, x2: float, y2: float, ttl_ms: int = 1350) -> None:
-        """Draw a fading dashed coral flight trail and target click ring like the Freefall hero visual."""
+        """Draw a fading dashed emerald flight trail and target click ring across all monitors."""
         self.win.deiconify()
+        x1, y1, x2, y2 = x1 - self._vx, y1 - self._vy, x2 - self._vx, y2 - self._vy
         ids: list[int] = []
         # Subtle curved control point for natural flight arc
         mx = (x1 + x2) / 2.0
@@ -457,7 +468,7 @@ class ConfirmPill:
             text="Allow Now",
             bg=CORAL,
             fg="#FFFFFF",
-            activebackground="#D9572E",
+            activebackground="#16A34A",
             activeforeground="#FFFFFF",
             relief="flat",
             padx=12,

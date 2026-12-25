@@ -136,15 +136,85 @@ def _col_letter(idx_1: int) -> str:
     return s
 
 
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _clean_xml(s: str) -> str:
+    return _XML_CTRL_RE.sub("", s or "")
+
+
+def _split_csv_row(row_text: str) -> list[str]:
+    """Split a CSV/table row while keeping quoted values and multi-arg Excel formulas intact."""
+    import csv
+    import io
+
+    raw = row_text.strip()
+    if not raw:
+        return []
+    # Markdown pipe row: | Item | Cost |
+    if raw.startswith("|") or raw.endswith("|"):
+        cells = [c.strip() for c in raw.strip("|").split("|")]
+        if all(re.match(r"^:?-+:?$", c) for c in cells if c):
+            return []
+        return cells
+    try:
+        tokens = next(csv.reader(io.StringIO(raw)), [])
+    except Exception:
+        tokens = raw.split(",")
+    # Rejoin unquoted formula args that got split on commas (e.g. =IF(B2>100, "Yes", "No"))
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        cell = tokens[i].strip()
+        if cell.startswith("="):
+            depth = cell.count("(") - cell.count(")")
+            while depth > 0 and i + 1 < len(tokens):
+                i += 1
+                cell += "," + tokens[i].strip()
+                depth = cell.count("(") - cell.count(")")
+        out.append(cell)
+        i += 1
+    return out
+
+
+def _repair_formula(raw_val: str, r_idx: int, c_idx: int, parsed_rows: list[list[str]]) -> str:
+    """Fix degenerate LLM formulas like =SUM(B2:B2) when numeric data sits in row/col above."""
+    expr = _clean_xml(raw_val[1:]).strip()
+    m_deg = re.match(r"^SUM\(([A-Z]+)(\d+):([A-Z]+)(\d+)\)$", expr, re.I)
+    if m_deg and m_deg.group(1).upper() == m_deg.group(3).upper() and m_deg.group(2) == m_deg.group(4):
+        # Check if previous row has multiple numeric columns (horizontal budget layout like Rent,Food,Internet | 1200,400,80)
+        if r_idx >= 3:
+            prev_row = parsed_rows[r_idx - 2]
+            num_cols = [
+                idx for idx, val in enumerate(prev_row, start=1)
+                if re.match(r"^-?\d+(?:\.\d+)?$", val.replace("$", "").replace(",", "").strip())
+            ]
+            if len(num_cols) >= 2:
+                return f"SUM({_col_letter(num_cols[0])}{r_idx - 1}:{_col_letter(num_cols[-1])}{r_idx - 1})"
+        # Otherwise check vertical numeric cells in same column above
+        col_nums = [
+            ri for ri in range(2, r_idx)
+            if c_idx - 1 < len(parsed_rows[ri - 1])
+            and re.match(r"^-?\d+(?:\.\d+)?$", parsed_rows[ri - 1][c_idx - 1].replace("$", "").replace(",", "").strip())
+        ]
+        if len(col_nums) >= 2:
+            col_l = _col_letter(c_idx)
+            return f"SUM({col_l}{col_nums[0]}:{col_l}{col_nums[-1]})"
+    return expr
+
+
 def create_excel_spreadsheet(title: str, rows_spec: str, *, open_after: bool = True) -> tuple[bool, str, str]:
-    """Create a real Microsoft Excel (.xlsx) workbook from pipe/newline-separated CSV rows."""
+    """Create a real Microsoft Excel (.xlsx) workbook from pipe/newline/Markdown CSV rows."""
     try:
         out_path = _unique_desktop_path(_safe_filename(title, ".xlsx"))
-        raw = (rows_spec or "").replace("\\n", "\n")
-        raw_rows = [r.strip() for r in (raw.split("|") if "|" in raw else raw.splitlines()) if r.strip()]
+        raw = _clean_xml((rows_spec or "").replace("\\n", "\n"))
+        if "\n" in raw:
+            raw_rows = [r.strip() for r in raw.splitlines() if r.strip()]
+        else:
+            raw_rows = [r.strip() for r in raw.split("|") if r.strip()]
         parsed_rows: list[list[str]] = []
         for r in raw_rows:
-            cells = [c.strip() for c in r.split(",")]
+            cells = _split_csv_row(r)
             if cells:
                 parsed_rows.append(cells)
         if not parsed_rows:
@@ -154,10 +224,11 @@ def create_excel_spreadsheet(title: str, rows_spec: str, *, open_after: bool = T
         for r_idx, row in enumerate(parsed_rows, start=1):
             c_xml: list[str] = []
             for c_idx, raw_val in enumerate(row, start=1):
+                raw_val = _clean_xml(raw_val)
                 ref = f"{_col_letter(c_idx)}{r_idx}"
-                # Formula support (=SUM(B2:B5))
+                # Formula support (=SUM(B2:B5)) with degenerate-range self-repair
                 if raw_val.startswith("=") and len(raw_val) > 1:
-                    f_esc = escape(raw_val[1:])
+                    f_esc = escape(_repair_formula(raw_val, r_idx, c_idx, parsed_rows))
                     c_xml.append(f'<c r="{ref}"><f>{f_esc}</f></c>')
                 else:
                     # Numeric detection
@@ -199,7 +270,8 @@ def create_excel_spreadsheet(title: str, rows_spec: str, *, open_after: bool = T
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
             'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-            '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>'
+            '<calcPr calcId="0" fullCalcOnLoad="1"/></workbook>'
         )
         wb_rels = (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -257,10 +329,32 @@ def create_excel_spreadsheet(title: str, rows_spec: str, *, open_after: bool = T
 # ---------------------------------------------------------------------------
 
 
+def _ics_escape(s: str) -> str:
+    return (
+        (s or "")
+        .replace("\\", "\\\\")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+        .replace("\r", "")
+        .replace(",", "\\,")
+        .replace(";", "\\;")
+    )
+
+
 def _parse_start_dt(start_str: str) -> datetime:
     s = (start_str or "").strip()
     now = datetime.now()
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %I:%M %p", "%Y-%m-%d"):
+    for fmt in (
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %I:%M %p",
+        "%Y-%m-%d %I:%M%p",
+        "%Y-%m-%d %I %p",
+        "%Y-%m-%d %I%p",
+        "%Y-%m-%d",
+    ):
         try:
             dt = datetime.strptime(s, fmt)
             if fmt == "%Y-%m-%d":
@@ -268,6 +362,22 @@ def _parse_start_dt(start_str: str) -> datetime:
             return dt
         except ValueError:
             continue
+    # Natural relative dates like "tomorrow at 3pm" or "today 5:30 pm"
+    m_rel = re.match(
+        r"^(today|tomorrow)(?:\s+at)?(?:\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?$",
+        s,
+        re.I,
+    )
+    if m_rel:
+        base = now + (timedelta(days=1) if m_rel.group(1).lower() == "tomorrow" else timedelta(0))
+        hr = int(m_rel.group(2)) if m_rel.group(2) else 9
+        mn = int(m_rel.group(3)) if m_rel.group(3) else 0
+        ampm = (m_rel.group(4) or "").lower()
+        if ampm == "pm" and hr < 12:
+            hr += 12
+        elif ampm == "am" and hr == 12:
+            hr = 0
+        return base.replace(hour=min(23, hr), minute=min(59, mn), second=0, microsecond=0)
     # Default: next whole hour today
     return (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
 
@@ -280,7 +390,9 @@ def add_calendar_event(
     *,
     open_after: bool = True,
 ) -> tuple[bool, str, str]:
-    """Create a local .ics calendar file AND open a pre-filled Google Calendar event in Chrome."""
+    """Create an RFC 5545 .ics calendar file AND open a pre-filled Google Calendar event in Chrome."""
+    import uuid
+
     try:
         start_dt = _parse_start_dt(start_str)
         mins = max(15, min(720, int(duration_mins or 60)))
@@ -292,15 +404,18 @@ def add_calendar_event(
         ev_dir.mkdir(parents=True, exist_ok=True)
         ics_path = ev_dir / _safe_filename(f"{start_dt.strftime('%Y%m%d_%H%M')}_{ev_title}", ".ics")
         dt_fmt = "%Y%m%dT%H%M%S"
+        dtstamp = datetime.now().strftime(dt_fmt)
         ics = (
             "BEGIN:VCALENDAR\r\n"
             "VERSION:2.0\r\n"
             "PRODID:-//FreeDive//AI Assistant//EN\r\n"
             "BEGIN:VEVENT\r\n"
+            f"UID:{uuid.uuid4().hex}@freedive\r\n"
+            f"DTSTAMP:{dtstamp}\r\n"
             f"DTSTART:{start_dt.strftime(dt_fmt)}\r\n"
             f"DTEND:{end_dt.strftime(dt_fmt)}\r\n"
-            f"SUMMARY:{ev_title}\r\n"
-            f"DESCRIPTION:{(details or '').replace(chr(10), ' ')}\r\n"
+            f"SUMMARY:{_ics_escape(ev_title)}\r\n"
+            f"DESCRIPTION:{_ics_escape(details)}\r\n"
             "END:VEVENT\r\n"
             "END:VCALENDAR\r\n"
         )

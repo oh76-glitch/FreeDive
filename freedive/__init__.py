@@ -1,3 +1,3 @@
-"""FreeDive — Ultra-fast local voice & vision desktop agent for Windows."""
+"""FreeDive — Ultra-fast local English voice & vision AI desktop co-pilot for Windows."""
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"

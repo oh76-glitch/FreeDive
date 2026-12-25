@@ -26,30 +26,38 @@ def _send_backend() -> WindowsBackend:
 
 
 def atomic_click_and_restore(sx: float, sy: float, button: str = "left", double: bool = False) -> tuple[bool, str]:
-    """Click (sx, sy) reliably in Chromium/Electron/Win32 apps and snap the user's cursor right back (~25ms)."""
+    """Click (sx, sy) reliably across monitors/DPI in Chromium/Electron/Win32 and snap the user's cursor right back (~30ms)."""
     try:
         orig_x, orig_y = cursor_position()
-        b = _send_backend()
-        b.post(OSEvent("mouse_move", float(sx), float(sy)))
+        tx, ty = int(round(float(sx))), int(round(float(sy)))
+        # SetCursorPos twice so cross-monitor mixed-DPI coordinates settle accurately
+        user32.SetCursorPos(tx, ty)
+        user32.SetCursorPos(tx, ty)
         time.sleep(0.015)
+        b = _send_backend()
         clicks = 2 if double else 1
         for i in range(clicks):
             if i:
                 time.sleep(0.03)
-            b.post(OSEvent("mouse_down", float(sx), float(sy), button=button))
+            b.post(OSEvent("mouse_down", float(tx), float(ty), button=button))
             time.sleep(0.015)
-            b.post(OSEvent("mouse_up", float(sx), float(sy), button=button))
-        time.sleep(0.015)
-        b.post(OSEvent("mouse_move", float(orig_x), float(orig_y)))
+            b.post(OSEvent("mouse_up", float(tx), float(ty), button=button))
+        time.sleep(0.02)
+        ox, oy = int(round(float(orig_x))), int(round(float(orig_y)))
+        user32.SetCursorPos(ox, oy)
+        user32.SetCursorPos(ox, oy)
         return True, "atomic_click"
     except Exception as exc:
         return False, str(exc)
+
 
 user32 = ctypes.windll.user32
 
 SW_MAXIMIZE = 3
 SW_MINIMIZE = 6
 SW_RESTORE = 9
+
+WM_CLOSE = 0x0010
 
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
@@ -267,26 +275,32 @@ class UIElementInfo:
         return self.screen_x + self.screen_w / 2.0, self.screen_y + self.screen_h / 2.0
 
 
-def find_target_window(hint: str | None = None, fallback_hwnd: int = 0):
-    """Find a visible non-Freefall top-level UIA WindowControl matching `hint` or `fallback_hwnd`."""
+_BROWSER_TITLE_TOKENS = ("google chrome", "chrome", "microsoft edge", "edge", "brave", "firefox", "opera")
+
+
+def find_target_window(hint: str | None = None, fallback_hwnd: int = 0, *, strict: bool = False):
+    """Find a visible (or minimized when hinted) non-FreeDive top-level UIA WindowControl."""
     root = auto.GetRootControl()
     candidates = []
     hint_low = (hint or "").strip().lower()
     for w in root.GetChildren():
         try:
             nm = (w.Name or "").strip()
-            if not nm or nm in ("FreeDive", "Freefall") or nm == "Program Manager" or w.IsOffscreen:
-                continue
-            r = w.BoundingRectangle
-            if r.width() < 80 or r.height() < 60:
+            if not nm or nm in ("FreeDive", "Freefall") or nm == "Program Manager":
                 continue
             hwnd = int(w.NativeWindowHandle or 0)
+            iconic = bool(hwnd and user32.IsIconic(hwnd))
+            if w.IsOffscreen and not (hint_low and iconic):
+                continue
+            if not iconic:
+                r = w.BoundingRectangle
+                if r.width() < 80 or r.height() < 60:
+                    continue
             candidates.append((w, nm, hwnd))
         except Exception:
             continue
 
     if hint_low:
-        # Match aliases like "google chrome" -> "chrome"
         tokens = [t for t in re.split(r"\W+", hint_low) if t and t not in ("the", "my", "app", "window", "tab")]
         best = None
         best_score = 0
@@ -300,6 +314,8 @@ def find_target_window(hint: str | None = None, fallback_hwnd: int = 0):
                 best = w
         if best is not None and best_score > 0:
             return best
+        if strict:
+            return None
 
     if fallback_hwnd:
         for w, _nm, hwnd in candidates:
@@ -307,6 +323,99 @@ def find_target_window(hint: str | None = None, fallback_hwnd: int = 0):
                 return w
 
     return candidates[0][0] if candidates else None
+
+
+def _find_browser_tab(query: str, budget_s: float = 0.40):
+    """Search open browser tab strips (never web DOM) for a TabItemControl matching `query`.
+
+    Returns (win_ctrl, tab_ctrl, tab_name, score) or None.
+    """
+    q_low = (query or "").strip().lower()
+    if not q_low:
+        return None
+    q_tokens = [t for t in re.split(r"\W+", q_low) if t and t not in ("the", "my", "tab", "page", "in", "on", "chrome", "google", "browser")]
+    if not q_tokens:
+        q_tokens = [t for t in re.split(r"\W+", q_low) if t]
+
+    root = auto.GetRootControl()
+    t0 = time.perf_counter()
+    best = None
+    best_sc = 0.0
+
+    for w in root.GetChildren():
+        if (time.perf_counter() - t0) > budget_s:
+            break
+        try:
+            wnm = (w.Name or "").strip()
+            wl = wnm.lower()
+            if not any(b in wl for b in _BROWSER_TITLE_TOKENS):
+                continue
+
+            def walk_tabs(c, d=0):
+                nonlocal best, best_sc
+                if d > 8 or (time.perf_counter() - t0) > budget_s:
+                    return
+                try:
+                    ct = c.ControlTypeName
+                    if ct == "DocumentControl":
+                        return
+                    if ct == "TabItemControl":
+                        tnm = " ".join((c.Name or "").split())
+                        if tnm:
+                            tl = tnm.lower()
+                            sc = 0.0
+                            if q_low in tl:
+                                sc = 1.0
+                            elif q_tokens:
+                                hits = sum(1 for tok in q_tokens if tok in tl)
+                                if hits:
+                                    sc = 0.5 + 0.45 * (hits / len(q_tokens))
+                            if sc > best_sc:
+                                best_sc = sc
+                                best = (w, c, tnm, sc)
+                        return
+                    for ch in c.GetChildren():
+                        walk_tabs(ch, d + 1)
+                except Exception:
+                    pass
+
+            walk_tabs(w, 0)
+        except Exception:
+            continue
+    return best if (best is not None and best_sc >= 0.65) else None
+
+
+def _bring_to_foreground(hwnd: int) -> None:
+    if not hwnd:
+        return
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetForegroundWindow(hwnd)
+        user32.BringWindowToTop(hwnd)
+    except Exception:
+        pass
+
+
+def _select_tab_control(tab_ctrl) -> bool:
+    try:
+        sp = tab_ctrl.GetSelectionItemPattern()
+        if sp is not None:
+            sp.Select()
+            return True
+    except Exception:
+        pass
+    ok, _ = _invoke_control(tab_ctrl)
+    if ok:
+        return True
+    try:
+        r = tab_ctrl.BoundingRectangle
+        if r.width() > 4 and r.height() > 4:
+            ok_c, _ = atomic_click_and_restore(r.left + r.width() / 2.0, r.top + r.height() / 2.0)
+            return ok_c
+    except Exception:
+        pass
+    return False
 
 
 def list_open_windows(limit: int = 8) -> list[tuple[int, str]]:
@@ -333,21 +442,97 @@ def list_open_windows(limit: int = 8) -> list[tuple[int, str]]:
 
 
 def focus_window_by_name(query: str) -> tuple[bool, int, str]:
-    """Focus an open top-level window matching `query` and return (ok, hwnd, title)."""
+    """Focus an open browser tab OR top-level window matching `query` (strict — never guesses a wrong window!)."""
+    q = (query or "").strip()
+    if not q:
+        return False, 0, "empty window/tab query"
+    ql = q.lower()
+    is_generic_browser = ql in ("chrome", "google chrome", "edge", "microsoft edge", "brave", "firefox", "browser")
     with auto.UIAutomationInitializerInThread():
-        w = find_target_window(hint=query)
+        # 1. If not explicitly asking for the whole browser app, check open browser tabs first!
+        if not is_generic_browser:
+            tab_hit = _find_browser_tab(q)
+            if tab_hit is not None:
+                bwin, tab_ctrl, tab_name, _sc = tab_hit
+                hwnd = int(bwin.NativeWindowHandle or 0)
+                _bring_to_foreground(hwnd)
+                time.sleep(0.08)
+                _select_tab_control(tab_ctrl)
+                return True, hwnd, tab_name
+
+        # 2. Strict top-level window match (returns None instead of a random window on miss!)
+        w = find_target_window(hint=q, strict=True)
         if w is None:
-            return False, 0, f'window "{query}" not found'
+            return False, 0, f'window or tab "{q}" not found'
         hwnd = int(w.NativeWindowHandle or 0)
-        title = (w.Name or query).strip()
-        if hwnd:
-            try:
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetForegroundWindow(hwnd)
-            except Exception:
-                pass
+        title = (w.Name or q).strip()
+        _bring_to_foreground(hwnd)
         return True, hwnd, title
+
+
+def close_window_or_tab(query: str) -> tuple[bool, str]:
+    """Cleanly close a matching top-level app window (via WM_CLOSE) or browser tab."""
+    q = (query or "").strip()
+    if not q:
+        return False, "empty target"
+    ql = q.lower()
+    is_generic_browser = ql in ("chrome", "google chrome", "edge", "microsoft edge", "brave", "firefox", "browser")
+    with auto.UIAutomationInitializerInThread():
+        # Prefer closing an exact standalone top-level window if it's NOT just a browser tab match
+        w = find_target_window(hint=q, strict=True)
+        if w is not None:
+            wnm = (w.Name or "").strip()
+            w_is_browser = any(b in wnm.lower() for b in _BROWSER_TITLE_TOKENS)
+            if is_generic_browser or not w_is_browser:
+                hwnd = int(w.NativeWindowHandle or 0)
+                if hwnd:
+                    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                    return True, f'Closed "{wnm[:50]}".'
+        # Otherwise check if it matches a specific browser tab and close just that tab
+        tab_hit = _find_browser_tab(q)
+        if tab_hit is not None:
+            bwin, tab_ctrl, tab_name, _sc = tab_hit
+            hwnd = int(bwin.NativeWindowHandle or 0)
+            _bring_to_foreground(hwnd)
+            time.sleep(0.08)
+            _select_tab_control(tab_ctrl)
+            time.sleep(0.08)
+            b = _send_backend()
+            b.post(OSEvent("key_down", key="control"))
+            b.post(OSEvent("key_down", key="w"))
+            time.sleep(0.02)
+            b.post(OSEvent("key_up", key="w"))
+            b.post(OSEvent("key_up", key="control"))
+            return True, f'Closed tab "{tab_name[:45]}".'
+        if w is not None:
+            hwnd = int(w.NativeWindowHandle or 0)
+            if hwnd:
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                return True, f'Closed "{(w.Name or q)[:50]}".'
+    return False, f'Could not find open window or tab "{q}".'
+
+
+def close_all_browser_tabs(browser: str = "chrome") -> tuple[bool, str]:
+    """Close all open windows/tabs of the specified browser cleanly via WM_CLOSE."""
+    b_low = (browser or "chrome").strip().lower()
+    if b_low == "browser":
+        b_low = "chrome"
+    closed = 0
+    with auto.UIAutomationInitializerInThread():
+        root = auto.GetRootControl()
+        for w in root.GetChildren():
+            try:
+                nm = (w.Name or "").strip()
+                if b_low in nm.lower():
+                    hwnd = int(w.NativeWindowHandle or 0)
+                    if hwnd:
+                        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                        closed += 1
+            except Exception:
+                continue
+    if closed:
+        return True, f"Closed {closed} {browser.title()} window{'s' if closed != 1 else ''} and all tabs."
+    return False, f"No open {browser.title()} window found."
 
 
 @dataclass
@@ -370,7 +555,7 @@ class ScreenContext:
         if self.url:
             lines.append(f"Current URL/File: {self.url[:130]}")
         if self.tabs:
-            lines.append("Open tabs: " + " | ".join(t[:36] for t in self.tabs[:8]))
+            lines.append("Open tabs: " + " | ".join(t[:48] for t in self.tabs[:12]))
         if self.visible_text:
             lines.append("Visible on screen: " + " · ".join(t[:60] for t in self.visible_text[:16]))
         return "\n".join(lines)
@@ -483,37 +668,37 @@ def snapshot_elements_with_context(
                             sh = max(2, int(rh * frame_h / max(1.0, disp_h)))
                             cx, cy = sx + sw // 2, sy + sh // 2
                             in_frame = 0 <= cx < frame_w and 0 <= cy < frame_h
-                            role = _ROLE_MAP[ct]
-                            val = ""
-                            if role in ("field", "combobox"):
+                            if in_frame:
+                                role = _ROLE_MAP[ct]
+                                val = ""
+                                if role in ("field", "combobox"):
+                                    try:
+                                        vp = ctrl.GetValuePattern()
+                                        if vp is not None:
+                                            val = " ".join((vp.Value or "").split())[:60]
+                                    except Exception:
+                                        pass
+                                enabled = True
                                 try:
-                                    vp = ctrl.GetValuePattern()
-                                    if vp is not None:
-                                        val = " ".join((vp.Value or "").split())[:60]
+                                    enabled = bool(ctrl.IsEnabled)
                                 except Exception:
                                     pass
-                            enabled = True
-                            try:
-                                enabled = bool(ctrl.IsEnabled)
-                            except Exception:
-                                pass
-                            c_hwnd = int(ctrl.NativeWindowHandle or 0) or win_hwnd
-                            n = next_n
-                            next_n += 1
-                            infos[n] = UIElementInfo(
-                                n=n,
-                                role=role,
-                                name=nm,
-                                value=val,
-                                enabled=enabled,
-                                screen_x=int(r.left),
-                                screen_y=int(r.top),
-                                screen_w=rw,
-                                screen_h=rh,
-                                hwnd=c_hwnd,
-                                control=ctrl,
-                            )
-                            if in_frame:
+                                c_hwnd = int(ctrl.NativeWindowHandle or 0) or win_hwnd
+                                n = next_n
+                                next_n += 1
+                                infos[n] = UIElementInfo(
+                                    n=n,
+                                    role=role,
+                                    name=nm,
+                                    value=val,
+                                    enabled=enabled,
+                                    screen_x=int(r.left),
+                                    screen_y=int(r.top),
+                                    screen_w=rw,
+                                    screen_h=rh,
+                                    hwnd=c_hwnd,
+                                    control=ctrl,
+                                )
                                 entry: dict[str, Any] = {
                                     "role": role,
                                     "title": nm,
@@ -531,7 +716,8 @@ def snapshot_elements_with_context(
                 pass
             try:
                 for ch in ctrl.GetChildren():
-                    if (ch.Name or "").strip().lower() == "bookmarks":
+                    ch_low = (ch.Name or "").strip().lower()
+                    if ch_low in ("bookmarks", "bookmarks bar"):
                         continue
                     walk(ch, depth + 1)
                     if (time.perf_counter() - t0) > budget_s:
@@ -563,9 +749,9 @@ def act_on_element(info: UIElementInfo, verb: str, text: str = "", press_enter: 
                 return bg_click_point(cx, cy)
 
         if verb == "el_press":
-            # For dropdowns, radio buttons, checkboxes, and menu items (especially Chrome Shadow DOM settings),
-            # atomic click-and-restore (~25ms) is far more reliable than UIA Invoke/Expand which Chromium often ignores!
-            if info.role in ("combobox", "radio", "checkbox", "menuitem"):
+            # For dropdowns, radio buttons, checkboxes, menu items, and web links (especially Chrome/YouTube DOM),
+            # atomic click-and-restore (~30ms) is far more reliable than UIA Invoke which Chromium often ignores!
+            if info.role in ("combobox", "radio", "checkbox", "menuitem", "link"):
                 cx, cy = info.center
                 return atomic_click_and_restore(cx, cy, button="left", double=False)
             ok, how = _invoke_control(ctrl)
@@ -589,6 +775,8 @@ def act_on_element(info: UIElementInfo, verb: str, text: str = "", press_enter: 
                 pass
             if set_ok:
                 if press_enter:
+                    if info.hwnd:
+                        _bring_to_foreground(info.hwnd)
                     time.sleep(0.05)
                     try:
                         b = _send_backend()
@@ -605,7 +793,8 @@ def act_on_element(info: UIElementInfo, verb: str, text: str = "", press_enter: 
             time.sleep(0.05)
             try:
                 b = _send_backend()
-                b.post(OSEvent("type_text", text=text))
+                # WindowsBackend expects OSEvent("unicode", text=...) — NOT "type_text"!
+                b.post(OSEvent("unicode", text=text))
                 if press_enter:
                     time.sleep(0.04)
                     b.post(OSEvent("key_down", key="return"))
@@ -641,11 +830,15 @@ _OPEN_BROWSER_SITE_RE = re.compile(
     re.I,
 )
 _SEARCH_RE = re.compile(r"^search(?:\s+for)?\s+(.+)$", re.I)
-_MEDIA_PLAY_RE = re.compile(r"^(?:play|pause|resume|stop|toggle)(?:\s+(?:the|this))?(?:\s+(?:video|youtube|music))?$", re.I)
+_MEDIA_PLAY_RE = re.compile(
+    r"^(?:(?:play|pause|resume|toggle)(?:\s+(?:the|this))?(?:\s+(?:video|youtube|music|song))?|stop\s+(?:the|this)\s+(?:video|youtube|music|song|audio))$",
+    re.I,
+)
 _MEDIA_MUTE_RE = re.compile(r"^(?:mute|unmute)(?:\s+(?:the|this))?(?:\s+(?:video|tab|audio))?$", re.I)
 _MEDIA_FULL_RE = re.compile(r"^(?:full\s*screen|exit\s+full\s*screen)(?:\s+(?:the|this))?(?:\s+video)?$", re.I)
 _NEW_TAB_AND_OPEN_RE = re.compile(
-    r"^(?:open\s+(?:a\s+)?new\s+tab\s+and\s+(?:open|go\s+to|search(?:\s+for)?)\s+(.+)|open\s+(.+?)\s+in\s+(?:a\s+)?new\s+tab)$",
+    r"^(?:(?:open|add|create)\s+(?:a\s+)?new\s+tab\s+(?:and\s+)?(?:open|go\s+(?:to|on)|search(?:\s+for)?)\s+(.+?)(?:\s+in\s+it)?|"
+    r"(?:open|go\s+(?:to|on))\s+(.+?)\s+in\s+(?:a\s+)?new\s+tab)$",
     re.I,
 )
 _NEW_TAB_ONLY_RE = re.compile(r"^(?:open\s+(?:a\s+)?)?new\s+tab$", re.I)
@@ -786,15 +979,18 @@ def try_fast_uia_task(
                     pass
             if not dry_run:
                 if dest:
-                    import os
                     from urllib.parse import quote_plus
+                    from .win_helpers import _DOMAIN_RE, _KNOWN_WEBSITES, open_url_in_chrome
 
-                    # Direct new tab in the default browser (Chrome) — instant, 100% reliable, never moves mouse!
-                    url = dest if re.match(r"^https?://", dest, re.I) else (
-                        "https://" + dest if ("." in dest and " " not in dest) else f"https://www.google.com/search?q={quote_plus(dest)}"
-                    )
-                    from .win_helpers import open_url_in_chrome
-
+                    dl = dest.lower()
+                    if re.match(r"^https?://", dest, re.I):
+                        url = dest
+                    elif dl in _KNOWN_WEBSITES:
+                        url = _KNOWN_WEBSITES[dl]
+                    elif " " not in dest and _DOMAIN_RE.match(dest):
+                        url = "https://" + dest
+                    else:
+                        url = f"https://www.google.com/search?q={quote_plus(dest)}"
                     open_url_in_chrome(url)
                 elif new_tab_ctrl is not None:
                     _invoke_control(new_tab_ctrl)
@@ -810,14 +1006,27 @@ def try_fast_uia_task(
                 "summary": lbl,
             }
 
-        # 1. Window management: maximize / minimize / restore / switch to <app>
-        # Skip when the user explicitly asks to switch to a browser "tab" (handled by clicking the TabItem below!).
+        # 1. Window & browser-tab management: maximize / minimize / restore / focus / switch to <app or tab>
         m = _WIN_CMD_RE.match(clean)
-        if m and not clean.lower().endswith(" tab"):
+        if m:
             verb = m.group(1).lower()
             target_name = m.group(2).strip()
+            if verb in ("focus", "switch to"):
+                if not dry_run:
+                    ok_f, _hwnd_f, title_f = focus_window_by_name(target_name)
+                    if not ok_f:
+                        return None
+                    wname = title_f[:48]
+                else:
+                    wname = target_name[:48]
+                return {
+                    "step": f"Switched to {wname}" if not dry_run else f"Would switch to {wname} (dry-run)",
+                    "x": 960.0,
+                    "y": 540.0,
+                    "summary": f"Switched to {wname}",
+                }
             hint = None if target_name.lower() in ("this", "it", "current", "active", "screen") else target_name
-            win = find_target_window(hint=hint, fallback_hwnd=fallback_hwnd)
+            win = find_target_window(hint=hint, fallback_hwnd=fallback_hwnd, strict=bool(hint))
             if win is None:
                 return None
             hwnd = int(win.NativeWindowHandle or 0)
@@ -830,11 +1039,9 @@ def try_fast_uia_task(
                     user32.SetForegroundWindow(hwnd)
                 elif verb.startswith("minim"):
                     user32.ShowWindow(hwnd, SW_MINIMIZE)
-                elif verb == "restore":
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                    user32.SetForegroundWindow(hwnd)
                 else:
-                    user32.ShowWindow(hwnd, SW_RESTORE)
+                    if user32.IsIconic(hwnd):
+                        user32.ShowWindow(hwnd, SW_RESTORE)
                     user32.SetForegroundWindow(hwnd)
             return {
                 "step": f"{verb.capitalize()}d {wname}" if not dry_run else f"Would {verb} {wname} (dry-run)",

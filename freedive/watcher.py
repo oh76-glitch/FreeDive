@@ -73,16 +73,18 @@ class ScreenWatcher:
         get_model: Callable[[], str],
         on_watch_status: Callable[[bool, str], None],
         on_trigger: Callable[[str, str], None],
+        is_busy: Callable[[], bool] | None = None,
     ) -> None:
         self._get_model = get_model
         self._on_watch_status = on_watch_status
         self._on_trigger = on_trigger
+        self._is_busy = is_busy
 
         self._grabber = FastScreenGrabber()
         self._stop_evt = threading.Event()
         self._lock = threading.Lock()
         self._rule: WatchRule | None = None
-        self._activity: collections.deque[tuple[str, str]] = collections.deque(maxlen=8)
+        self._activity: collections.deque[tuple[float, str, str]] = collections.deque(maxlen=8)
         self._last_title = ""
         self._thread: threading.Thread | None = None
 
@@ -101,9 +103,10 @@ class ScreenWatcher:
     def stop_background(self) -> None:
         self._stop_evt.set()
 
-    def recent_activity(self, limit: int = 5) -> list[str]:
+    def recent_activity(self, limit: int = 5, max_age_s: float = 120.0) -> list[str]:
+        now = time.monotonic()
         with self._lock:
-            items = list(self._activity)[-limit:]
+            items = [(ts, title) for mono, ts, title in self._activity if (now - mono) <= max_age_s][-limit:]
         return [f"{ts} {title}" for ts, title in items]
 
     def start_watch(self, goal: str, *, action_task: str = "", continuous: bool = False) -> None:
@@ -136,7 +139,7 @@ class ScreenWatcher:
             self._last_title = title
             ts = datetime.now().strftime("%H:%M")
             with self._lock:
-                self._activity.append((ts, title))
+                self._activity.append((time.monotonic(), ts, title))
         return fg, title
 
     def _check_condition_sync(self, rule: WatchRule, hwnd: int, win_title: str, frame, jpeg: bytes, disp) -> tuple[bool, str]:
@@ -185,7 +188,7 @@ class ScreenWatcher:
                     "model": model,
                     "stream": False,
                     "keep_alive": "60m",
-                    "options": {"temperature": 0.0, "num_predict": 40},
+                    "options": {"temperature": 0.0, "num_predict": 40, "num_ctx": 3072},
                     "messages": [
                         {"role": "system", "content": WATCH_SYSTEM_PROMPT},
                         user_msg,
@@ -212,6 +215,10 @@ class ScreenWatcher:
             if rule is None:
                 last_sig = None
                 self._stop_evt.wait(2.5)
+                continue
+
+            if self._is_busy and self._is_busy():
+                self._stop_evt.wait(1.0)
                 continue
 
             now = time.monotonic()

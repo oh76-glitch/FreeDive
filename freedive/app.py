@@ -90,17 +90,12 @@ class FreeDiveDesktopApp:
         self.confirm_pill = ConfirmPill(self.root)
 
         # Local TTS + Microphone + Always-On Hands-Free VAD Monitor
+        self._vad_transcribing = False
         self.speaker = LocalSpeaker()
         self.speaker.enabled = self.settings.speak_replies
         self.mic = MicRecorder(on_level=self._on_mic_level)
-        self.vad = ContinuousVoiceMonitor(
-            on_utterance=self._on_vad_utterance,
-            on_speech_start=lambda: self.root.after(0, self._on_vad_speech_start),
-            on_level=self._on_mic_level,
-            should_pause=lambda: self.mic.recording or self.speaker.speaking or self.engine.busy,
-        )
 
-        # FreeDive Engine
+        # FreeDive Engine (created before VAD so should_pause never races on self.engine!)
         self.engine = FreeDiveEngine(
             self.settings,
             on_state=self._cb_state,
@@ -114,6 +109,13 @@ class FreeDiveDesktopApp:
             on_stt_ready=self._cb_stt_ready,
             on_thought=self._cb_thought,
             on_watch_status=self._cb_watch_status,
+        )
+
+        self.vad = ContinuousVoiceMonitor(
+            on_utterance=self._on_vad_utterance,
+            on_speech_start=lambda: self.root.after(0, self._on_vad_speech_start),
+            on_level=self._on_mic_level,
+            should_pause=lambda: self.mic.recording or self.speaker.speaking or self.engine.busy or self._vad_transcribing,
         )
 
         self._build_ui()
@@ -691,10 +693,12 @@ class FreeDiveDesktopApp:
         self._draw_mic_button(True)
 
     def _on_vad_utterance(self, pcm: bytes, rate: int) -> None:
+        self._vad_transcribing = True
         self.root.after(0, lambda: (self._draw_mic_button(False), self._set_header_status("Transcribing…", CORAL)))
         t0 = time.perf_counter()
 
         def _on_done(text: str, err: str | None) -> None:
+            self._vad_transcribing = False
             dt = time.perf_counter() - t0
             self.root.after(0, lambda: self._handle_vad_transcript(text, err, dt))
 
@@ -705,13 +709,8 @@ class FreeDiveDesktopApp:
             if self.settings.always_on_mic:
                 self._set_header_status("Always-On Ready", EMERALD)
             return
-        clean = text.strip()
-        # Reject common Whisper ambient-noise hallucinations in hands-free mode
-        low_clean = re.sub(r"[^a-z0-9\s]", "", clean.lower()).strip()
-        if low_clean in (
-            "", "you", "thank you", "thanks for watching", "thanks for listening",
-            "subscribe", "bye", "okay", "ok", "um", "uh", "hmm", "music", "applause",
-        ) or len(low_clean) < 3:
+        clean = self.engine.filter_english_transcript(text)
+        if not clean or len(clean) < 3 or self.speaker.is_recent_echo(clean):
             if self.settings.always_on_mic:
                 self._set_header_status("Always-On Ready", EMERALD)
             return
@@ -721,7 +720,7 @@ class FreeDiveDesktopApp:
                 self._set_header_status("Always-On Ready", EMERALD)
                 return
             clean = m_wake.group(1).strip() or "Hey FreeDive"
-        self._handle_transcript(clean, None, dt)
+        self._handle_transcript(clean, None, dt, from_vad=True)
 
     def _stop_watch_clicked(self) -> None:
         self.engine.stop_watch()
@@ -846,7 +845,7 @@ class FreeDiveDesktopApp:
 
         self.engine.transcribe_async(pcm, self.mic.rate, _on_transcribed)
 
-    def _handle_transcript(self, text: str, err: str | None, dt: float) -> None:
+    def _handle_transcript(self, text: str, err: str | None, dt: float, *, from_vad: bool = False) -> None:
         if err:
             self._set_header_status("Speech error", ROSE)
             self.companion.set_state("error", "Speech error")
@@ -854,15 +853,22 @@ class FreeDiveDesktopApp:
             self._add_step_row(err, "error", dt)
             return
         if not text:
-            self._set_header_status("Heard nothing", AMBER)
+            self._set_header_status("Always-On Ready" if self.settings.always_on_mic else "Heard nothing", EMERALD if self.settings.always_on_mic else AMBER)
             self.companion.set_state("idle")
+            return
+        # Check 0ms Intent Gate before resetting the UI card so ignored ambient speech never flashes!
+        norm_p = self.engine.normalize_english_intent(text)
+        kind, _canned = self.engine.classify_intent(norm_p, from_vad=from_vad)
+        if kind == "ignore":
+            if self.settings.always_on_mic:
+                self._set_header_status("Always-On Ready", EMERALD)
             return
         self.guide_ink.clear()
         self._reset_now_card(text)
         self._add_step_row(f'Heard "{text}"', "done", dt)
         if self.settings.mode == "drive" and self._last_user_hwnd:
             focus_hwnd(self._last_user_hwnd)
-        self.engine.run_task(text, target_hwnd=self._last_user_hwnd)
+        self.engine.run_task(text, target_hwnd=self._last_user_hwnd, from_vad=from_vad)
 
     def _on_mic_level(self, level: float) -> None:
         self.companion.set_mic_level(level)
@@ -892,12 +898,14 @@ class FreeDiveDesktopApp:
         self.root.after(0, lambda: self._add_step_row(text, status, elapsed_s))
 
     def _cb_say(self, text: str) -> None:
+        # Trigger TTS immediately on caller thread so LocalSpeaker.speaking flips True BEFORE engine._busy becomes False!
+        self.speaker.speak(text)
+
         def _u():
             self.reply_lbl.configure(text=text)
             self.reply_lbl.pack(fill="x", pady=(8, 0))
             self._position_popover()
             self.toast.show(text)
-            self.speaker.speak(text)
 
         self.root.after(0, _u)
 
@@ -921,20 +929,25 @@ class FreeDiveDesktopApp:
 
         self.root.after(0, _u)
 
-    def _cb_log(self, _msg: str) -> None:
-        pass
+    def _cb_log(self, msg: str) -> None:
+        import logging
+
+        logging.getLogger("freedive").info(msg)
 
     def _cb_confirm(self, action_text: str, reason: str, cb) -> None:
         self.root.after(0, lambda: self.confirm_pill.ask(action_text, reason, cb))
 
     def _cb_task_done(self, status: str, summary: str) -> None:
+        if status == "stopped":
+            self.speaker.stop()
+
         def _u():
             self._task_start_t = None
             if status == "error":
                 self._add_step_row(summary, "error")
                 self._set_header_status("Error", ROSE)
             elif status == "stopped":
-                self._set_header_status("Waiting for you", AMBER)
+                self._set_header_status("Always-On Ready" if self.settings.always_on_mic else "Waiting for you", EMERALD if self.settings.always_on_mic else AMBER)
             else:
                 self._set_header_status("Done", EMERALD)
                 if summary and summary.lower() not in ("done", "summary") and not self.reply_lbl.winfo_ismapped():
@@ -947,7 +960,10 @@ class FreeDiveDesktopApp:
     def _cb_stt_ready(self, spec: str, ok: bool, err: str) -> None:
         def _u():
             if ok:
-                self._set_header_status("Waiting for you", AMBER)
+                if self.settings.always_on_mic:
+                    self._set_header_status("Always-On Ready", EMERALD)
+                else:
+                    self._set_header_status("Waiting for you", AMBER)
                 self.task_title_lbl.configure(text=f"Online — speak anytime or hold {self._hotkey_label()}")
             else:
                 self._set_header_status("Voice check needed", ROSE)
