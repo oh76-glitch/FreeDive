@@ -350,8 +350,49 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
         fut = asyncio.run_coroutine_threadsafe(self.engine._run_task_serialized(text), self.engine._loop)
         fut.result(timeout=8.0)
 
-    def test_version_is_1_0_0(self) -> None:
-        self.assertEqual(freedive.__version__, "1.0.0")
+    def test_version_is_1_0_1(self) -> None:
+        self.assertEqual(freedive.__version__, "1.0.1")
+
+    def test_v101_log_bug_regressions(self) -> None:
+        # 1. _send_hotkey uses backend.post(OSEvent(...)), NEVER backend.press()!
+        posted = []
+        fake_backend = mock.MagicMock()
+        fake_backend.post.side_effect = lambda ev: posted.append((ev.kind, ev.key))
+        eng_mod._send_hotkey(["ctrl", "t"], backend=fake_backend)
+        self.assertEqual(posted, [("key_down", "control"), ("key_down", "t"), ("key_up", "t"), ("key_up", "control")])
+
+        # 2. Chromium ARIA buttons with enabled=False still parse cleanly for `press #35`
+        t_dis = ElementTable(
+            table="wa",
+            frame_seq=1,
+            width=448,
+            height=252,
+            elements={35: {"role": "button", "title": "New chat", "x": 100, "y": 40, "w": 30, "h": 30, "enabled": False}},
+        )
+        c35 = fp._normalize_line("press #35", 448, 252, t_dis)
+        self.assertIsNotNone(c35)
+        assert c35 is not None
+        self.assertEqual(c35.verb, "el_press")
+        self.assertEqual(c35.args.get("el"), 35)
+
+        # 3. Incomplete fragment "Can you?" is ignored in 0ms
+        self.assertEqual(eng_mod.FreeDiveEngine.classify_intent("Can you?")[0], "ignore")
+
+        # 4. Real user utterances from freedive.log execute via instant fast-lanes
+        extra_cases = [
+            ("Then you open a new tab.", "new tab"),
+            ("up in a new tab and have Google on.", "google"),
+            ("Open a new tab and have Google on.", "google"),
+            ("Can you open Google Chrome and open TradingView?", "tradingview"),
+            ("Can you open Gemini up?", "gemini"),
+            ("Can you open Gemini app?", "gemini"),
+            ("Can you go to minute 5?", "minute 5"),
+        ]
+        for prompt, expected_sub in extra_cases:
+            self.done.clear()
+            self._run_sync(prompt)
+            self.assertTrue(self.done, f"No completion for {prompt!r}")
+            self.assertIn(expected_sub, self.done[-1][1].lower(), f"{prompt!r} -> {self.done[-1]}")
 
     def test_fast_lanes_all_execute_without_llm(self) -> None:
         cases = [

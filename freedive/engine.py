@@ -63,6 +63,21 @@ from .win_helpers import (
 )
 
 
+def _send_hotkey(keys: list[str], backend=None) -> None:
+    """Press a key or modifier combo cleanly via WindowsBackend.post(OSEvent(...)) (never .press!)."""
+    if not keys:
+        return
+    key_map = {"ctrl": "control", "win": "super", "enter": "return"}
+    norm_keys = [key_map.get(k.lower(), k.lower()) for k in keys]
+    b = backend if backend is not None else make_input_backend(True)
+    mark_agent_input(0.22)
+    for k in norm_keys:
+        b.post(OSEvent("key_down", key=k))
+    time.sleep(0.025)
+    for k in reversed(norm_keys):
+        b.post(OSEvent("key_up", key=k))
+
+
 def _friendly_step(cmd: Command) -> str:
     v, a = cmd.verb, cmd.args
     if v == "click":
@@ -718,6 +733,8 @@ class FreeDiveEngine:
         )
         if _re.match(r"^(?:can\s+you\s+hear\s+me|you\s+hear\s+(?:me|what\s+i'?m\s+saying)|are\s+you\s+(?:there|listening))$", low):
             return "chat", "Yes, I'm here and listening!"
+        if _re.match(r"^(?:can\s+you|could\s+you|would\s+you|please|will\s+you)$", low):
+            return "ignore", ""
         if _re.match(r"^(?:how\s+about\s+that|next\s+time[\s,]+(?:yes\s+)?i(?:'m|\s+am)\s+here|good\s+luck\b.*)$", low):
             return "ignore", ""
         if _re.match(r"^(?:hi|hello|hey)(?:[\s,!]+|$)", low) and not _TASK_CUE.search(low):
@@ -996,9 +1013,11 @@ class FreeDiveEngine:
                 r"\boften\b(?=\s+(?:youtube|google|chrome|notepad|word|excel|settings|tradingview|discord|spotify|a\s+new\s+tab|the\b))",
                 "open",
             ),
+            (r"^\s*then\s+you\b", "Can you"),
+            (r"\bset\s+for\s+youtube\b", "search YouTube"),
             (r"^\s*turn\s+(?:you|it)\s+up\b", "turn up volume"),
             (
-                r"^\s*up\s+in\s+(google\s+chrome|chrome|youtube|notepad|word|excel|discord|spotify|settings)\b",
+                r"^\s*up\s+in\s+(a\s+new\s+tab|new\s+tab|google\s+chrome|chrome|youtube|notepad|word|excel|discord|spotify|settings|tradingview|gemini)\b",
                 r"open \1",
             ),
         ]:
@@ -1094,10 +1113,19 @@ class FreeDiveEngine:
                     self.on_task_done("done", msg)
                     self._busy = False
                     return
+                is_visual_gen = bool(
+                    _re.search(
+                        r"\b(?:make|generate|create|draw|render|design)\s+(?:me\s+)?(?:a|an)?\s*"
+                        r"(?:picture|image|photo|drawing|illustration|artwork|logo|video|clip|animation)\b",
+                        g_q,
+                        _re.I,
+                    )
+                )
                 ok_g, g_reply = await asyncio.to_thread(
                     ask_gemini_app,
-                    f"{g_q}\n(Give a clear, concise answer with no filler.)",
+                    g_q if is_visual_gen else f"{g_q}\n(Give a clear, concise answer with no filler.)",
                     return_to_hwnd=target_hwnd,
+                    visual_mode=is_visual_gen,
                 )
                 if ok_g:
                     self._record_recent(norm_task, g_reply[:160])
@@ -1234,7 +1262,7 @@ class FreeDiveEngine:
                 if live:
                     exec_backend = make_input_backend(True)
                     for _ in range(reps):
-                        exec_backend.press([key_name])
+                        _send_hotkey([key_name], backend=exec_backend)
                         await asyncio.sleep(0.02)
                 self._record_recent(norm_task, msg)
                 self.on_step(msg if live else f"{msg} (dry-run)", "done", 0.05)
@@ -1242,6 +1270,54 @@ class FreeDiveEngine:
                     self.on_say(msg)
                 self.on_state("done", "Done")
                 self.on_task_done("done", msg)
+                self._busy = False
+                return
+
+        # 00a2. Instant Video/YouTube seek ("go to minute 5", "skip forward 2 minutes", "go back 30 seconds")
+        if not guide:
+            m_seek_min = _re.match(r"^(?:go|jump|skip)\s+to\s+minute\s+(\d{1,2})$", clean_cmd, _re.I)
+            m_seek_rel = _re.match(
+                r"^(?:skip|go|fast)\s+(forward|ahead|back|backward)\s+(\d{1,3})\s*(min(?:ute)?s?|sec(?:ond)?s?)$",
+                clean_cmd,
+                _re.I,
+            )
+            if m_seek_min or m_seek_rel:
+                if m_seek_min:
+                    mins_n = max(0, min(15, int(m_seek_min.group(1))))
+                    steps_10s = mins_n * 6
+                    seek_msg = f"Jumped to minute {mins_n}."
+                    if live:
+                        if target_hwnd:
+                            focus_hwnd(target_hwnd)
+                            await asyncio.sleep(0.05)
+                        exec_backend = make_input_backend(True)
+                        _send_hotkey(["0"], backend=exec_backend)
+                        await asyncio.sleep(0.06)
+                        for _ in range(steps_10s):
+                            _send_hotkey(["l"], backend=exec_backend)
+                            await asyncio.sleep(0.02)
+                else:
+                    direction = m_seek_rel.group(1).lower()
+                    amt = max(1, int(m_seek_rel.group(2)))
+                    unit = m_seek_rel.group(3).lower()
+                    secs = amt * 60 if unit.startswith("min") else amt
+                    steps_10s = max(1, min(60, round(secs / 10.0)))
+                    skey = "j" if direction.startswith("back") else "l"
+                    seek_msg = f"Skipped {direction} {amt} {unit}."
+                    if live:
+                        if target_hwnd:
+                            focus_hwnd(target_hwnd)
+                            await asyncio.sleep(0.05)
+                        exec_backend = make_input_backend(True)
+                        for _ in range(steps_10s):
+                            _send_hotkey([skey], backend=exec_backend)
+                            await asyncio.sleep(0.02)
+                self._record_recent(norm_task, seek_msg)
+                self.on_step(seek_msg if live else f"{seek_msg} (dry-run)", "done", 0.1)
+                if live:
+                    self.on_say(seek_msg)
+                self.on_state("done", "Done")
+                self.on_task_done("done", seek_msg)
                 self._busy = False
                 return
 
@@ -1270,9 +1346,38 @@ class FreeDiveEngine:
                 self._busy = False
                 return
 
-        # 00c. Instant "Open/Add a new tab and open <site>" fast-lane (~0.1s — runs BEFORE complex_task!)
+        # 00b2. Instant "Open Google Chrome and open/go to <site>" (~0.1s instead of 6 turns / 56s!)
+        m_ch_site = _re.match(
+            r"^(?:open|launch|start)\s+(?:google\s+)?chrome\s+(?:and\s+)?(?:open|go\s+(?:to|on)|visit|load|have|put)\s+(.+?)(?:\s+(?:on|up|in\s+it))?$",
+            clean_cmd,
+            _re.I,
+        )
+        if m_ch_site and not guide and not _re.search(r"\b(?:two|both|tabs|different|separate|search|chat)\b", m_ch_site.group(1), _re.I):
+            ch_dest = m_ch_site.group(1).strip(" \"'.")
+            if ch_dest and len(ch_dest.split()) <= 3:
+                if live:
+                    ok_cs, _k_cs, lbl_cs = await asyncio.to_thread(open_target, ch_dest)
+                    if not ok_cs:
+                        from urllib.parse import quote_plus
+                        from .win_helpers import open_url_in_chrome
+
+                        await asyncio.to_thread(open_url_in_chrome, f"https://www.google.com/search?q={quote_plus(ch_dest)}")
+                        lbl_cs = ch_dest
+                else:
+                    lbl_cs = ch_dest
+                msg = f"Opened {lbl_cs} in Google Chrome."
+                self._record_recent(norm_task, msg)
+                self.on_step(msg if live else f"{msg} (dry-run)", "done", 0.1)
+                if live:
+                    self.on_say(msg)
+                self.on_state("done", "Done")
+                self.on_task_done("done", msg)
+                self._busy = False
+                return
+
+        # 00c. Instant "Open/Add a new tab and open/have <site> [on]" fast-lane (~0.1s — runs BEFORE complex_task!)
         m_nt_site = _re.match(
-            r"^(?:(?:open|add|create|make|start)\s+(?:a\s+)?new\s+tab\s+(?:and\s+)?(?:open|go\s+(?:to|on)|visit|load)\s+(.+?)(?:\s+in\s+it)?|"
+            r"^(?:(?:open|add|create|make|start)\s+(?:a\s+)?new\s+tab\s+(?:and\s+)?(?:open|go\s+(?:to|on)|visit|load|have|put)\s+(.+?)(?:\s+(?:on|up|in\s+it))?|"
             r"(?:open|go\s+(?:to|on)|visit|load)\s+(.+?)\s+in\s+(?:a\s+)?new\s+tab)$",
             clean_cmd,
             _re.I,
@@ -1392,8 +1497,7 @@ class FreeDiveEngine:
                         if target_hwnd:
                             focus_hwnd(target_hwnd)
                             await asyncio.sleep(0.05)
-                        exec_backend = make_input_backend(True)
-                        exec_backend.press(list(_hk_keys))
+                        _send_hotkey(list(_hk_keys))
                     self._record_recent(norm_task, _hk_msg)
                     self.on_step(_hk_msg if live else f"{_hk_msg} (dry-run)", "done", 0.05)
                     if live:
@@ -1403,8 +1507,12 @@ class FreeDiveEngine:
                     self._busy = False
                     return
 
-            # 0a. Instant single app/site open: "Google Chrome", "open Epic Games", "open a dialer", "open sound settings"
-            m_open = _re.match(r"^(?:(?:open|launch|start|run|go\s+to|visit)(?:\s+up)?\s+)?(?:(?:a|an|the|my)\s+)?(.+)$", clean_cmd, _re.I)
+            # 0a. Instant single app/site open: "Google Chrome", "open Gemini app", "open a dialer", "open sound settings"
+            m_open = _re.match(
+                r"^(?:(?:open|launch|start|run|go\s+to|visit)(?:\s+up)?\s+)?(?:(?:a|an|the|my)\s+)?(.+?)(?:\s+(?:up|app))?$",
+                clean_cmd,
+                _re.I,
+            )
             cand = (m_open.group(1).strip() if m_open else "").strip("\"'")
             explicit_open = bool(_re.match(r"^(?:open|launch|start|run|go\s+to|visit)\b", clean_cmd, _re.I))
             if cand and len(cand.split()) <= 4 and (explicit_open or "." in cand or cand.lower() in (

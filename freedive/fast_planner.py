@@ -798,6 +798,16 @@ def _normalize_line(
             except Exception:
                 pass
         return parsed
+    # Chromium/WhatsApp Web ARIA buttons often report IsEnabled=False even when clickable;
+    # if `press #N` / `click #N` was rejected only because `enabled=False`, still allow clicking #N!
+    m_el_fb = re.match(r"^(?:press|click)\s+#(\d+)$", line, re.I)
+    if m_el_fb and table is not None:
+        el_id = int(m_el_fb.group(1))
+        el_entry = table.elements.get(el_id)
+        if isinstance(el_entry, dict):
+            return Command("el_press", {"el": el_id, "element": el_entry, "table": table.table}, f"press #{el_id}", 0)
+    if parsed is not None and hasattr(parsed, "reason"):
+        _trace(f"parse_rejected line={line!r} reason={getattr(parsed, 'reason', '')!r}")
     return None
 
 

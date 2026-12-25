@@ -292,11 +292,40 @@ def find_chrome_exe() -> str | None:
     return None
 
 
+_CHROME_PROFILE_CACHE: str | None = None
+
+
+def _chrome_last_profile() -> str:
+    """Read Chrome's last_used profile name from Local State so Chrome never blocks on the profile picker."""
+    global _CHROME_PROFILE_CACHE
+    if _CHROME_PROFILE_CACHE is not None:
+        return _CHROME_PROFILE_CACHE
+    try:
+        ls_path = Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "User Data" / "Local State"
+        if ls_path.is_file():
+            import json as _json
+
+            data = _json.loads(ls_path.read_text(encoding="utf-8"))
+            prof = str((data.get("profile") or {}).get("last_used") or "").strip()
+            if prof:
+                _CHROME_PROFILE_CACHE = prof
+                return prof
+    except Exception:
+        pass
+    _CHROME_PROFILE_CACHE = ""
+    return ""
+
+
 def open_url_in_chrome(url: str) -> None:
-    """Open an http/https URL directly in Google Chrome (avoiding Avast/other system defaults)."""
+    """Open an http/https URL directly in Google Chrome's active profile (bypassing Avast & profile picker)."""
     chrome = find_chrome_exe()
     if chrome:
-        subprocess.Popen([chrome, url], creationflags=subprocess.DETACHED_PROCESS)
+        args = [chrome]
+        prof = _chrome_last_profile()
+        if prof:
+            args.append(f"--profile-directory={prof}")
+        args.append(url)
+        subprocess.Popen(args, creationflags=subprocess.DETACHED_PROCESS)
     else:
         os.startfile(url)
 

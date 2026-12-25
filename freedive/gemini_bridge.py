@@ -171,13 +171,18 @@ def ask_gemini_app(
     return_to_hwnd: int = 0,
     timeout_s: float = 32.0,
     should_stop=None,
+    visual_mode: bool = False,
 ) -> tuple[bool, str]:
-    """Ask the user's signed-in Gemini (in Chrome) a prompt, wait for completion, and return the copied response text."""
+    """Ask the user's signed-in Gemini (in Chrome) a prompt.
+
+    When `visual_mode=True` (image/video generation), submits the prompt and leaves Chrome focused on Gemini
+    so the user sees the generated picture/video directly instead of trying to clipboard-copy text.
+    """
     clean_prompt = (prompt or "").strip()
     if not clean_prompt:
         return False, "Empty prompt"
 
-    orig_hwnd = return_to_hwnd or get_foreground_hwnd()
+    orig_hwnd = 0 if visual_mode else (return_to_hwnd or get_foreground_hwnd())
     prev_clipboard = read_clipboard()
     hwnd = 0
     try:
@@ -245,6 +250,10 @@ def ask_gemini_app(
             b.post(OSEvent("key_down", key="return"))
             time.sleep(0.03)
             b.post(OSEvent("key_up", key="return"))
+
+            if visual_mode:
+                # Leave Chrome open on Gemini so the user sees the generated image/video directly!
+                return True, f'Sent "{clean_prompt[:60]}" to Google Gemini in Chrome.'
 
             # Wait for Gemini to start & finish generating!
             deadline = time.monotonic() + timeout_s
