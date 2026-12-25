@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "freedive"
 version = "0.9.0"
-description = "Ultra-fast local voice & vision desktop agent for Windows with its own coral cursor and 2-stage UIA + vision planner."
+description = "Ultra-fast local English voice & vision desktop co-pilot for Windows with its own emerald-green cursor, Google Gemini bridge, and 3-tier hybrid UIA + Ollama vision planner."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

@@ -11,22 +11,23 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
     & (Join-Path $root ".venv\Scripts\pip.exe") install -e $root
 }
 
-# Create Desktop & Start Menu shortcuts
+# Create Desktop & Start Menu shortcuts (direct python.exe, minimized console, green icon)
 $ws = New-Object -ComObject WScript.Shell
 $desktop = [Environment]::GetFolderPath("Desktop")
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
-$vbs = Join-Path $root "FreeDive.vbs"
-$ico = Join-Path $root "freedive\freedive.ico"
+$pyExe = Join-Path $root ".venv\Scripts\python.exe"
+$ico = Join-Path $root "freedive\freedive_green.ico"
 
 foreach ($dir in @($desktop, $startMenu)) {
-    $lnk = $ws.CreateShortcut((Join-Path $dir "FreeDive.lnk"))
-    $lnk.TargetPath = "$env:SystemRoot\System32\wscript.exe"
-    $lnk.Arguments = "`"$vbs`""
+    $lnk = $ws.CreateShortcut((Join-Path $dir "FreeDive App.lnk"))
+    $lnk.TargetPath = $pyExe
+    $lnk.Arguments = "-m freedive"
     $lnk.WorkingDirectory = $root
     $lnk.IconLocation = "$ico,0"
-    $lnk.Description = "FreeDive — Local Voice & Vision Desktop Agent"
+    $lnk.Description = "FreeDive v0.9.0 — All-Green English AI Co-Pilot (8B + Gemini + Voice)"
+    $lnk.WindowStyle = 7
     $lnk.Save()
 }
 
 Write-Host "FreeDive installed! Launching..." -ForegroundColor Green
-Start-Process wscript.exe -ArgumentList "`"$vbs`""
+Start-Process -FilePath $pyExe -ArgumentList "-m freedive" -WorkingDirectory $root -WindowStyle Minimized
