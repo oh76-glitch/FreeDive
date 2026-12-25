@@ -350,8 +350,8 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
         fut = asyncio.run_coroutine_threadsafe(self.engine._run_task_serialized(text), self.engine._loop)
         fut.result(timeout=8.0)
 
-    def test_version_is_1_0_1(self) -> None:
-        self.assertEqual(freedive.__version__, "1.0.1")
+    def test_version_is_1_0_2(self) -> None:
+        self.assertEqual(freedive.__version__, "1.0.2")
 
     def test_v101_log_bug_regressions(self) -> None:
         # 1. _send_hotkey uses backend.post(OSEvent(...)), NEVER backend.press()!
@@ -387,6 +387,13 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
             ("Can you open Gemini up?", "gemini"),
             ("Can you open Gemini app?", "gemini"),
             ("Can you go to minute 5?", "minute 5"),
+            ("Open Google Crop.", "google chrome"),
+            ("Can you search YouTube and type MrBeast?", 'searched youtube for "mrbeast"'),
+            ("Can you play a song for Tidal Swift?", 'playing "taylor swift" on youtube'),
+            ("Can you open YouTube Taylor Swift?", 'searched youtube for "taylor swift"'),
+            ("YouTube Taylor Swift please.", 'searched youtube for "taylor swift"'),
+            ("Can you search for Taylor Swift and play the first music?", 'playing "taylor swift" on youtube'),
+            ("Can you open Word documents?", "microsoft word"),
         ]
         for prompt, expected_sub in extra_cases:
             self.done.clear()

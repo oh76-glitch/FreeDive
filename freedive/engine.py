@@ -997,7 +997,8 @@ class FreeDiveEngine:
         for pat, rep in [
             (r"\bgogill\.com\b", "google.com"),
             (r"\bgogill\b", "Google"),
-            (r"\bgoogle\s+(?:crone|crown|cran)\b", "Google Chrome"),
+            (r"\bgoogle\s+(?:crone|crown|cran|crop|crump|crum|crome|chrom)\b", "Google Chrome"),
+            (r"\b(?:tidal|tailor)\s+swift\b", "Taylor Swift"),
             (r"\banti[\s\-]+gravity\b", "Antigravity"),
             (r"\byou\s+tube\b", "YouTube"),
             (r"\bnote\s+pad\b", "Notepad"),
@@ -1321,15 +1322,16 @@ class FreeDiveEngine:
                 self._busy = False
                 return
 
-        # 00b. Instant YouTube Play-First-Video fast-lane (~0.8s — actually plays the top video instead of stopping on search!)
+        # 00b. Instant YouTube Play-First-Video fast-lane (~0.8s — plays top video even without saying "on YouTube"!)
         m_yt_play = _re.match(
             r"^(?:(?:play|watch|put\s+on|listen\s+to)\s+(?:(?:a\s+)?(?:song|video|music)\s+(?:for|by|of)\s+)?(.+?)\s+(?:on\s+)?youtube|"
-            r"(?:(?:go\s+(?:on|to)|open)\s+youtube\s+(?:and\s+)?|(?:search|find)\s+(?:in\s+(?:the\s+)?search\s+of\s+|on\s+)?youtube\s+(?:for\s+)?)(.+?)\s+(?:and|then)\s+(?:play|watch|click|open)\s+(?:the\s+)?(?:first|top|1st)\b.*)$",
+            r"(?:play|put\s+on|listen\s+to)\s+(?:(?:a\s+)?(?:song|music|track)\s+(?:for|by|of)\s+|(?:a\s+)?video\s+(?:of|about|by)\s+)(.+?)|"
+            r"(?:(?:go\s+(?:on|to)|open)\s+youtube\s+(?:and\s+)?|(?:search|find)\s+(?:(?:in\s+(?:the\s+)?search\s+of\s+|on\s+)?youtube\s+)?(?:for\s+)?)(.+?)\s+(?:and|then)\s+(?:play|watch|click|open)\s+(?:the\s+)?(?:first|top|1st)\b.*)$",
             clean_cmd,
             _re.I,
         )
-        if m_yt_play and not guide:
-            yt_play_q = (m_yt_play.group(1) or m_yt_play.group(2) or "").replace('"', "").replace("'", "").strip(" ,.")
+        if m_yt_play and not guide and not _re.search(r"\b(?:on\s+(?:spotify|apple\s+music|netflix|twitch))\b", clean_cmd, _re.I):
+            yt_play_q = (m_yt_play.group(1) or m_yt_play.group(2) or m_yt_play.group(3) or "").replace('"', "").replace("'", "").strip(" ,.")
             if yt_play_q:
                 from .win_helpers import open_url_in_chrome, resolve_youtube_first_video
 
@@ -1453,16 +1455,18 @@ class FreeDiveEngine:
                         self._busy = False
                         return
 
-        # 00e. Direct YouTube search shortcut ("go on YouTube and search X", "search YouTube for X")
+        # 00e. Direct YouTube search shortcut ("go on YouTube and search X", "search YouTube and type X", "YouTube Taylor Swift")
         m_yt_q = _re.match(
-            r"^(?:(?:go\s+(?:on|to)|open)\s+youtube\s+(?:and\s+)?(?:search(?:\s+for)?|look\s+(?:up|for)|find)\s+|"
-            r"(?:search|find)\s+(?:on\s+)?youtube\s+(?:for\s+)?)(.+)$",
+            r"^(?:(?:go\s+(?:on|to)|open)\s+youtube\s+(?:and\s+)?(?:search(?:\s+for)?|type|look\s+(?:up|for)|find)\s+|"
+            r"(?:search|find)\s+(?:on\s+)?youtube\s+(?:(?:and\s+)?(?:type|search(?:\s+for)?)\s+|for\s+)?|"
+            r"(?:open\s+)?youtube\s+)(.+)$",
             clean_cmd,
             _re.I,
         )
         if m_yt_q and not guide and not _re.search(r"\b(?:and\s+(?:play|click|open|watch)|then)\b", m_yt_q.group(1), _re.I):
             yt_q = m_yt_q.group(1).replace('"', "").replace("'", "").strip()
-            if yt_q:
+            yt_q = _re.sub(r"^(?:and\s+)?(?:type|search(?:\s+for)?|look\s+(?:up|for)|find)\s+", "", yt_q, flags=_re.I).strip()
+            if yt_q and yt_q.lower() not in ("app", "website", "site", "page", "tab", "home", "in chrome", "in google chrome", "in a new tab"):
                 from urllib.parse import quote_plus
                 from .win_helpers import open_url_in_chrome
 
@@ -1514,6 +1518,20 @@ class FreeDiveEngine:
                 _re.I,
             )
             cand = (m_open.group(1).strip() if m_open else "").strip("\"'")
+            # Normalize natural Office app phrases ("Word documents", "Excel sheet", "PowerPoint slides")
+            _OFFICE_APP_ALIASES = {
+                "word document": "Microsoft Word",
+                "word documents": "Microsoft Word",
+                "word doc": "Microsoft Word",
+                "word docs": "Microsoft Word",
+                "microsoft word document": "Microsoft Word",
+                "excel sheet": "Microsoft Excel",
+                "excel spreadsheet": "Microsoft Excel",
+                "powerpoint presentation": "Microsoft PowerPoint",
+                "powerpoint slides": "Microsoft PowerPoint",
+            }
+            if cand.lower() in _OFFICE_APP_ALIASES:
+                cand = _OFFICE_APP_ALIASES[cand.lower()]
             explicit_open = bool(_re.match(r"^(?:open|launch|start|run|go\s+to|visit)\b", clean_cmd, _re.I))
             if cand and len(cand.split()) <= 4 and (explicit_open or "." in cand or cand.lower() in (
                 "google chrome", "chrome", "youtube", "google", "notepad", "calculator", "spotify",
