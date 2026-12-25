@@ -28,6 +28,9 @@ def _send_backend() -> WindowsBackend:
 def atomic_click_and_restore(sx: float, sy: float, button: str = "left", double: bool = False) -> tuple[bool, str]:
     """Click (sx, sy) reliably across monitors/DPI in Chromium/Electron/Win32 and snap the user's cursor right back (~30ms)."""
     try:
+        from .win_helpers import mark_agent_input
+
+        mark_agent_input(0.28)
         orig_x, orig_y = cursor_position()
         tx, ty = int(round(float(sx))), int(round(float(sy)))
         # SetCursorPos twice so cross-monitor mixed-DPI coordinates settle accurately
@@ -46,6 +49,7 @@ def atomic_click_and_restore(sx: float, sy: float, button: str = "left", double:
         ox, oy = int(round(float(orig_x))), int(round(float(orig_y)))
         user32.SetCursorPos(ox, oy)
         user32.SetCursorPos(ox, oy)
+        mark_agent_input(0.12)
         return True, "atomic_click"
     except Exception as exc:
         return False, str(exc)

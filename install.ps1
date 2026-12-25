@@ -24,7 +24,7 @@ foreach ($dir in @($desktop, $startMenu)) {
     $lnk.Arguments = "-m freedive"
     $lnk.WorkingDirectory = $root
     $lnk.IconLocation = "$ico,0"
-    $lnk.Description = "FreeDive v0.10.0 — All-Green English AI Co-Pilot (8B + Gemini + Voice)"
+    $lnk.Description = "FreeDive v1.0.0 — Skydive-Grade Local English AI Co-Pilot (8B + Gemini + Voice)"
     $lnk.WindowStyle = 7
     $lnk.Save()
 }

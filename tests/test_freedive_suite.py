@@ -350,8 +350,8 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
         fut = asyncio.run_coroutine_threadsafe(self.engine._run_task_serialized(text), self.engine._loop)
         fut.result(timeout=8.0)
 
-    def test_version_is_0_10_0(self) -> None:
-        self.assertEqual(freedive.__version__, "0.10.0")
+    def test_version_is_1_0_0(self) -> None:
+        self.assertEqual(freedive.__version__, "1.0.0")
 
     def test_fast_lanes_all_execute_without_llm(self) -> None:
         cases = [
@@ -380,6 +380,136 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
         self.engine.run_task("Good job, buddy.")
         self.assertEqual(self.done[-1][0], "done")
         self.assertTrue(self.says)
+
+
+class TestSkydiveUpgrades(unittest.TestCase):
+    def test_mid_task_steering_without_restart(self) -> None:
+        steps: list[str] = []
+        s = config_store.AppSettings(mode="dry-run")
+        eng = eng_mod.FreeDiveEngine(
+            s,
+            on_state=lambda *_a: None,
+            on_step=lambda text, _st, _dt: steps.append(text),
+            on_log=lambda _m: None,
+            on_say=lambda _t: None,
+            on_fly=lambda *_a: None,
+            on_draw=lambda *_a: None,
+            on_confirm_request=lambda *_a: None,
+            on_stt_ready=lambda *_a: None,
+            on_task_done=lambda *_a: None,
+        )
+        try:
+            eng._busy = True
+            eng.run_task("No, click the other file")
+            pulled = eng.pull_steering()
+            self.assertEqual(pulled, ["No, click the other file"])
+            self.assertEqual(eng.pull_steering(), [])
+            self.assertTrue(any("Steered:" in st for st in steps))
+        finally:
+            eng._busy = False
+            eng.shutdown()
+
+    def test_teach_mode_detection_and_uia_annotations(self) -> None:
+        for t in (
+            "Show me where the save button is",
+            "Where is the search bar?",
+            "Highlight the settings menu",
+            "Point out the download icon",
+            "Teach me how to export a PDF",
+        ):
+            self.assertTrue(fp.is_teach_request(t), f"Expected teach=True for {t!r}")
+        for t in ("Open Chrome", "Click Save", "Play Taylor Swift on YouTube"):
+            self.assertFalse(fp.is_teach_request(t), f"Expected teach=False for {t!r}")
+
+        self.assertEqual(fp._parse_meta_directive('highlight #5 "Search bar"'), ("ui_highlight", (5, "Search bar")))
+        self.assertEqual(fp._parse_meta_directive('circle #9 "Save"'), ("ui_circle", (9, "Save")))
+        self.assertEqual(fp._parse_meta_directive('arrow #1 "Click here"'), ("ui_arrow", (1, "Click here")))
+        self.assertEqual(fp._parse_meta_directive('show_note #5 "Type URL here"'), ("ui_show_note", (5, "Type URL here")))
+        self.assertEqual(fp._parse_meta_directive('show_note 500 300 "Helpful tip"'), ("xy_show_note", (500, 300, "Helpful tip")))
+        self.assertEqual(fp._parse_meta_directive("clear_annotations"), ("clear_annotations", None))
+
+    def test_overlay_style_and_cursor_speed_commands(self) -> None:
+        self.assertEqual(win_helpers.parse_color_name("dark gray"), "#1F2428")
+        self.assertEqual(win_helpers.parse_color_name("yellow"), "#FACC15")
+        self.assertEqual(win_helpers.parse_color_name("#123abc"), "#123ABC")
+
+        styles: list[dict] = []
+        speeds: list[str] = []
+        draws: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "settings.json"
+            with mock.patch.object(config_store, "SETTINGS_PATH", p):
+                s = config_store.AppSettings(mode="dry-run")
+                eng = eng_mod.FreeDiveEngine(
+                    s,
+                    on_state=lambda *_a: None,
+                    on_step=lambda *_a: None,
+                    on_log=lambda _m: None,
+                    on_say=lambda _t: None,
+                    on_fly=lambda *_a: None,
+                    on_draw=lambda verb, _a: draws.append(verb),
+                    on_confirm_request=lambda *_a: None,
+                    on_stt_ready=lambda *_a: None,
+                    on_task_done=lambda *_a: None,
+                    on_style_change=lambda st: styles.append(st),
+                    on_speed_change=lambda sp: speeds.append(sp),
+                )
+                try:
+                    eng.run_task("Change the text background to dark gray")
+                    self.assertEqual(eng.settings.overlay_bg_color, "#1F2428")
+                    self.assertTrue(styles)
+
+                    eng.run_task("Set overlay opacity to 80%")
+                    self.assertEqual(eng.settings.overlay_opacity, 0.8)
+
+                    eng.run_task("Set cursor speed to slow")
+                    self.assertEqual(eng.settings.cursor_speed, "slow")
+                    self.assertEqual(speeds[-1], "slow")
+
+                    eng.run_task("Clear all annotations")
+                    self.assertIn("clear", draws)
+                finally:
+                    eng.shutdown()
+
+    def test_high_stakes_safeguard_detection(self) -> None:
+        from freefall.commands import Command
+
+        c_send = Command("el_press", {"el": 4}, "press #4", 0)
+        self.assertIsNotNone(fp.detect_high_stakes_action(c_send, "Send message", "WhatsApp - Google Chrome"))
+        self.assertIsNotNone(fp.detect_high_stakes_action(c_send, "Place your order", "Amazon Checkout"))
+        self.assertIsNotNone(fp.detect_high_stakes_action(c_send, "Delete permanently", "File Explorer"))
+        self.assertIsNone(fp.detect_high_stakes_action(c_send, "Search", "Google Chrome"))
+
+        c_sdel = Command("press", {"keys": ["shift", "delete"]}, "press shift+delete", 0)
+        self.assertIsNotNone(fp.detect_high_stakes_action(c_sdel, "", "Documents"))
+
+        c_ce = Command("press", {"keys": ["ctrl", "return"]}, "press ctrl+return", 0)
+        self.assertIsNotNone(fp.detect_high_stakes_action(c_ce, "", "Inbox - Gmail - Google Chrome"))
+        self.assertIsNone(fp.detect_high_stakes_action(c_ce, "", "Untitled - Notepad"))
+
+    def test_agent_input_shield_and_settings_persistence(self) -> None:
+        win_helpers.mark_agent_input(0.25)
+        self.assertTrue(win_helpers.is_agent_injecting())
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "settings.json"
+            with mock.patch.object(config_store, "SETTINGS_PATH", p):
+                s = config_store.AppSettings(
+                    cursor_speed="slow",
+                    mic_muted=True,
+                    high_stakes_guard=True,
+                    human_override=True,
+                    overlay_bg_color="#1F2428",
+                    overlay_text_color="#FACC15",
+                    overlay_opacity=0.82,
+                )
+                config_store.save_settings(s)
+                loaded = config_store.load_settings()
+                self.assertEqual(loaded.cursor_speed, "slow")
+                self.assertTrue(loaded.mic_muted)
+                self.assertEqual(loaded.overlay_bg_color, "#1F2428")
+                self.assertEqual(loaded.overlay_text_color, "#FACC15")
+                self.assertAlmostEqual(loaded.overlay_opacity, 0.82, places=2)
 
 
 if __name__ == "__main__":

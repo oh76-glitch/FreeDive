@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.10.0-22C55E?style=flat-square" alt="Version 0.10.0" />
+  <img src="https://img.shields.io/badge/version-1.0.0-22C55E?style=flat-square" alt="Version 1.0.0" />
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0D1210?style=flat-square&logo=windows&logoColor=22C55E" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/python-3.11%2B-0D1210?style=flat-square&logo=python&logoColor=22C55E" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/AI-Ollama%208B%20%2B%20Gemini-0D1210?style=flat-square&logo=ollama&logoColor=22C55E" alt="Ollama 8B + Gemini" />
@@ -42,7 +42,10 @@ Unlike traditional vision-only agents that spend 10–20 seconds encoding a scre
 - **Zero-API Google Gemini Bridge:** Uses your signed-in Google Gemini tab in Google Chrome (`ask_gemini`, `gemini_write`, `gemini_doc`, `gemini_excel`) for deep research, writing, structured documents, and data tables — no API key needed.
 - **Native Word, Excel & Calendar Creation:** Generates formatted `.docx` Word documents, `.xlsx` Excel spreadsheets with live formulas (`=SUM(...)`), and `.ics` + pre-filled Google Calendar events in Chrome.
 - **Zero-Hardcode Autonomous App & File Discovery:** Dynamically indexes your Start Menu, `Get-StartApps`, Registry `App Paths`, `Program Files`, and Desktop/Documents/Downloads files automatically.
-- **Always-On Screen Monitor (`Watch`):** Uses 0.4ms perceptual screen-diffing (0% GPU while static) to watch for on-screen changes and alert you or trigger a follow-up action automatically.
+- **Skydive-Grade Mid-Task Steering & Instant Override:** Switch seamlessly between voice and text in one session (with a 1-click **`🔊 Mic / 🔇 Muted`** toggle), steer multi-step runs live (*"No, the other file"*) without restarting, and yield/panic-stop instantly via physical input, **`Esc` × 2**, **`Ctrl + Space`** while busy, or **`■ Stop`**.
+- **On-Screen Teaching Overlay (Teach Mode vs. Do Mode):** Ask *"show me where X is"* or *"highlight the Save button"* to draw DPI-exact UIA-bound circles, arrows, bounding-box highlights, and dismissible **`✕`** sticky notes — plus customize overlay background/text colors and opacity naturally (*"change the text background to dark gray"*).
+- **Customizable Cursor Speed & High-Stakes Safeguards:** Pick **`Slow / Teaching`**, **`Default`**, or **`Fastest`** green-cursor speed, with automatic pause-and-confirm banners (approvable by click, **`Enter`**, or saying **"Yes"**) before sending emails/messages, submitting purchases/forms, or permanent deletions.
+- **Always-On Screen Monitor (`Watch`) & Live Perceptual Diffing:** Uses 0.4ms 16×16 perceptual screen-diffing both for continuous screen watch rules and to immediately detect post-click screen changes without blind delays.
 
 ```mermaid
 flowchart LR

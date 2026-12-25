@@ -595,6 +595,136 @@ def _key_down(vk: int) -> bool:
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
 
 
+# Shared timestamp so PhysicalInputOverride ignores FreeDive's own atomic clicks/keystrokes
+_AGENT_INJECTING_UNTIL = 0.0
+_AGENT_INJECT_LOCK = threading.Lock()
+
+
+def mark_agent_input(duration_s: float = 0.22) -> None:
+    global _AGENT_INJECTING_UNTIL
+    until = time.monotonic() + max(0.05, float(duration_s))
+    with _AGENT_INJECT_LOCK:
+        if until > _AGENT_INJECTING_UNTIL:
+            _AGENT_INJECTING_UNTIL = until
+
+
+def is_agent_injecting() -> bool:
+    with _AGENT_INJECT_LOCK:
+        return time.monotonic() < _AGENT_INJECTING_UNTIL
+
+
+_NAMED_COLORS: dict[str, str] = {
+    "black": "#0B0E0D",
+    "dark": "#111614",
+    "dark green": "#0D1A14",
+    "emerald": "#22C55E",
+    "green": "#22C55E",
+    "mint": "#86EFAC",
+    "dark gray": "#1F2428",
+    "dark grey": "#1F2428",
+    "gray": "#374151",
+    "grey": "#374151",
+    "slate": "#1E293B",
+    "charcoal": "#1C1F24",
+    "navy": "#0F172A",
+    "blue": "#3B82F6",
+    "dark blue": "#172554",
+    "cyan": "#22D3EE",
+    "teal": "#14B8A6",
+    "white": "#FFFFFF",
+    "off white": "#F0FDF4",
+    "yellow": "#FACC15",
+    "amber": "#F5B731",
+    "gold": "#F59E0B",
+    "purple": "#A855F7",
+    "dark purple": "#2E1065",
+    "pink": "#EC4899",
+    "red": "#F43F5E",
+    "rose": "#F43F5E",
+    "orange": "#FB923C",
+}
+
+
+def parse_color_name(raw: str) -> str | None:
+    """Resolve a human color name (e.g. 'dark gray', 'yellow') or #RRGGBB hex string."""
+    s = re.sub(r"\s+", " ", (raw or "").strip().lower()).rstrip("?.! ")
+    if not s:
+        return None
+    if re.match(r"^#[0-9a-f]{6}$", s):
+        return s.upper()
+    if s in _NAMED_COLORS:
+        return _NAMED_COLORS[s]
+    # Try longest key substring match ("a dark gray color" -> "dark gray")
+    for k in sorted(_NAMED_COLORS.keys(), key=len, reverse=True):
+        if re.search(rf"\b{re.escape(k)}\b", s):
+            return _NAMED_COLORS[k]
+    return None
+
+
+class PhysicalInputOverride:
+    """Hook-free human-override monitor: yields agent control instantly on physical mouse/key input."""
+
+    def __init__(
+        self,
+        *,
+        on_override: Callable[[str], None],
+        watch_mouse: bool = True,
+        watch_keys: bool = True,
+        move_threshold_px: int = 44,
+    ) -> None:
+        self.on_override = on_override
+        self.watch_mouse = watch_mouse
+        self.watch_keys = watch_keys
+        self.move_threshold_px = move_threshold_px
+        self._stop_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._triggered = False
+
+    def start(self) -> "PhysicalInputOverride":
+        self._stop_evt.clear()
+        self._triggered = False
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="freedive-override")
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+
+    def _loop(self) -> None:
+        # Grace window after start so releasing Enter/Ctrl+Space doesn't immediately self-pause
+        time.sleep(0.35)
+        last_x, last_y = get_cursor_pos()
+        # Non-modifier printable/control keys to watch for physical override (A-Z, 0-9, Backspace, Tab, Enter)
+        watch_vks = [0x01, 0x02, 0x08, 0x09, 0x0D] + list(range(0x30, 0x3A)) + list(range(0x41, 0x5B))
+        while not self._stop_evt.is_set() and not self._triggered:
+            if is_agent_injecting():
+                last_x, last_y = get_cursor_pos()
+                time.sleep(0.04)
+                continue
+            cx, cy = get_cursor_pos()
+            if self.watch_mouse and math.hypot(cx - last_x, cy - last_y) >= self.move_threshold_px:
+                self._triggered = True
+                try:
+                    self.on_override("mouse movement")
+                except Exception:
+                    pass
+                return
+            last_x, last_y = cx, cy
+            if self.watch_keys:
+                # Ignore Ctrl+Space / Alt+Space combo (handled by PushToTalkMonitor)
+                if not (_key_down(VK_CONTROL) and _key_down(VK_SPACE)):
+                    for vk in watch_vks:
+                        if _key_down(vk):
+                            self._triggered = True
+                            reason = "mouse click" if vk in (0x01, 0x02) else "keyboard input"
+                            try:
+                                self.on_override(reason)
+                            except Exception:
+                                pass
+                            return
+            time.sleep(0.035)
+
+
 class PushToTalkMonitor:
     """Polls global hotkey state cleanly without swallowing keyboard input."""
 
@@ -604,21 +734,26 @@ class PushToTalkMonitor:
         on_start: Callable[[], None],
         on_stop: Callable[[], None],
         on_double_esc: Callable[[], None] | None = None,
+        is_busy: Callable[[], bool] | None = None,
+        on_panic_stop: Callable[[], None] | None = None,
     ) -> None:
         self.hotkey = hotkey
         self.on_start = on_start
         self.on_stop = on_stop
         self.on_double_esc = on_double_esc
+        self.is_busy = is_busy
+        self.on_panic_stop = on_panic_stop
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
         self._active = False
         self._held_since = 0.0
+        self._panic_swallowed = False
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop_evt.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="freefall-ptt")
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="freedive-ptt")
         self._thread.start()
 
     def stop(self) -> None:
@@ -638,10 +773,10 @@ class PushToTalkMonitor:
         last_esc_t = 0.0
         while not self._stop_evt.is_set():
             now = time.monotonic()
-            # Double-Esc kill switch (even while idle/listening/speaking)
+            # Double-Esc kill switch within 1.0s (even while idle/listening/speaking)
             esc_down = _key_down(VK_ESCAPE)
             if esc_down and not esc_was_down:
-                if now - last_esc_t <= 0.85:
+                if now - last_esc_t <= 1.0:
                     last_esc_t = 0.0
                     if self.on_double_esc:
                         try:
@@ -654,7 +789,15 @@ class PushToTalkMonitor:
 
             pressed = self._combo_pressed()
             if pressed:
-                if not self._active:
+                # Pressing the talk shortcut while FreeDive is actively executing acts as instant panic stop!
+                if not self._active and not self._panic_swallowed and self.is_busy and self.is_busy():
+                    self._panic_swallowed = True
+                    if self.on_panic_stop:
+                        try:
+                            self.on_panic_stop()
+                        except Exception:
+                            pass
+                elif not self._active and not self._panic_swallowed:
                     if self._held_since == 0.0:
                         self._held_since = now
                     elif now - self._held_since >= 0.14:
@@ -665,6 +808,7 @@ class PushToTalkMonitor:
                             pass
             else:
                 self._held_since = 0.0
+                self._panic_swallowed = False
                 if self._active:
                     self._active = False
                     try:

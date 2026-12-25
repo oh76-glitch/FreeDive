@@ -12,6 +12,7 @@ from typing import Any
 import pystray
 
 from .config_store import (
+    CURSOR_SPEED_PRESETS,
     HOTKEY_PRESETS,
     KEY_ENV_MAP,
     PROVIDER_PRESETS,
@@ -85,9 +86,11 @@ class FreeDiveDesktopApp:
         # Overlays (all excluded from screen capture!)
         self.companion = CompanionOverlay(self.root)
         self.companion.set_enabled(self.settings.show_companion)
+        self.companion.set_speed(self.settings.cursor_speed)
         self.guide_ink = GuideInkOverlay(self.root)
         self.toast = AnswerToast(self.root)
         self.confirm_pill = ConfirmPill(self.root)
+        self._apply_overlay_style()
 
         # Local TTS + Microphone + Always-On Hands-Free VAD Monitor
         self._vad_transcribing = False
@@ -109,13 +112,16 @@ class FreeDiveDesktopApp:
             on_stt_ready=self._cb_stt_ready,
             on_thought=self._cb_thought,
             on_watch_status=self._cb_watch_status,
+            on_style_change=self._cb_style_change,
+            on_speed_change=self._cb_speed_change,
         )
 
+        # Keep VAD alive during active confirmations so voice "Yes"/"No" works, AND during busy tasks for mid-task steering!
         self.vad = ContinuousVoiceMonitor(
             on_utterance=self._on_vad_utterance,
             on_speech_start=lambda: self.root.after(0, self._on_vad_speech_start),
             on_level=self._on_mic_level,
-            should_pause=lambda: self.mic.recording or self.speaker.speaking or self.engine.busy or self._vad_transcribing,
+            should_pause=lambda: self.settings.mic_muted or self.mic.recording or self.speaker.speaking or self._vad_transcribing,
         )
 
         self._build_ui()
@@ -130,12 +136,14 @@ class FreeDiveDesktopApp:
         self._own_hwnd = top_hwnd
         exclude_from_capture(top_hwnd)
 
-        # Global Push-to-Talk & Double-Esc monitor
+        # Global Push-to-Talk, Double-Esc (1.0s), & Busy-Shortcut Panic Stop
         self.ptt = PushToTalkMonitor(
             hotkey=self.settings.hotkey,
             on_start=lambda: self.root.after(0, self._start_listening),
             on_stop=lambda: self.root.after(0, self._stop_listening_and_run),
             on_double_esc=lambda: self.root.after(0, self._on_stop_clicked),
+            is_busy=lambda: self.engine.busy,
+            on_panic_stop=lambda: self.root.after(0, self._on_stop_clicked),
         )
         self.ptt.start()
 
@@ -195,6 +203,21 @@ class FreeDiveDesktopApp:
         self.live_pill.pack(side="left", padx=(8, 0))
         self.live_pill.bind("<Button-1>", lambda _e: self._toggle_always_on())
         self._refresh_live_pill()
+
+        # Quick Mic Mute/Unmute toggle (keeps floating text bar active in the same session!)
+        self.mute_pill = tk.Label(
+            hdr,
+            text="🔊",
+            fg=TEXT_PRIMARY,
+            bg="#16241D",
+            font=("Segoe UI Semibold", 8),
+            padx=6,
+            pady=2,
+            cursor="hand2",
+        )
+        self.mute_pill.pack(side="left", padx=(5, 0))
+        self.mute_pill.bind("<Button-1>", lambda _e: self._toggle_mic_mute())
+        self._refresh_mute_pill()
 
         hide_btn = tk.Label(hdr, text="—", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 11), cursor="hand2", padx=6)
         hide_btn.pack(side="right")
@@ -457,23 +480,60 @@ class FreeDiveDesktopApp:
             style="Dark.TCombobox",
         ).pack(fill="x", pady=(2, 6))
 
-        # Hotkey row (English-only optimized)
+        # Hotkey + Cursor Speed row
         row = tk.Frame(f, bg=BG_CARD)
         row.pack(fill="x", pady=(0, 6))
-        tk.Label(row, text="Talk Shortcut (English Only)", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8)).pack(anchor="w")
+        left_r = tk.Frame(row, bg=BG_CARD)
+        left_r.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        tk.Label(left_r, text="Talk Shortcut (EN)", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8)).pack(anchor="w")
         self.hk_var = tk.StringVar(value=self.settings.hotkey)
         ttk.Combobox(
-            row,
+            left_r,
             textvariable=self.hk_var,
             values=[val for _, val in HOTKEY_PRESETS],
             state="readonly",
             style="Dark.TCombobox",
         ).pack(fill="x", pady=(2, 0))
 
+        right_r = tk.Frame(row, bg=BG_CARD)
+        right_r.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        tk.Label(right_r, text="Cursor Speed", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8)).pack(anchor="w")
+        self.speed_var = tk.StringVar(value=self.settings.cursor_speed)
+        ttk.Combobox(
+            right_r,
+            textvariable=self.speed_var,
+            values=[val for _, val in CURSOR_SPEED_PRESETS],
+            state="readonly",
+            style="Dark.TCombobox",
+        ).pack(fill="x", pady=(2, 0))
+
+        # Overlay Customization row (BG, Text, Opacity %)
+        ov_row = tk.Frame(f, bg=BG_CARD)
+        ov_row.pack(fill="x", pady=(0, 6))
+        tk.Label(ov_row, text="Overlay BG / Text / Opacity %", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8)).pack(anchor="w")
+        ov_fields = tk.Frame(ov_row, bg=BG_CARD)
+        ov_fields.pack(fill="x", pady=(2, 0))
+        self.ov_bg_var = tk.StringVar(value=self.settings.overlay_bg_color)
+        self.ov_fg_var = tk.StringVar(value=self.settings.overlay_text_color)
+        self.ov_op_var = tk.StringVar(value=str(int(round(self.settings.overlay_opacity * 100))))
+        for v, w_ch in ((self.ov_bg_var, 10), (self.ov_fg_var, 10), (self.ov_op_var, 5)):
+            tk.Entry(
+                ov_fields,
+                textvariable=v,
+                width=w_ch,
+                bg=BG_FIELD,
+                fg=TEXT_PRIMARY,
+                insertbackground=CORAL,
+                relief="flat",
+                font=("Consolas", 8),
+            ).pack(side="left", padx=(0, 6), ipady=3)
+
         # Toggles
         self.speak_var = tk.BooleanVar(value=self.settings.speak_replies)
         self.companion_var = tk.BooleanVar(value=self.settings.show_companion)
         self.confirm_var = tk.BooleanVar(value=self.settings.confirmations)
+        self.high_stakes_var = tk.BooleanVar(value=self.settings.high_stakes_guard)
+        self.override_var = tk.BooleanVar(value=self.settings.human_override)
         self.always_on_var = tk.BooleanVar(value=self.settings.always_on_mic)
         self.wake_word_var = tk.BooleanVar(value=self.settings.wake_word_only)
         self.autostart_var = tk.BooleanVar(value=self.settings.auto_start)
@@ -484,7 +544,9 @@ class FreeDiveDesktopApp:
             (self.autostart_var, "Start FreeDive automatically with Windows"),
             (self.speak_var, "Speak replies aloud (local Windows voice)"),
             (self.companion_var, "Show floating companion orb on screen"),
-            (self.confirm_var, "Ask before sending, deleting, or closing"),
+            (self.high_stakes_var, "Pause & confirm high-stakes actions (send/buy/delete)"),
+            (self.override_var, "Pause immediately on physical user override (Drive)"),
+            (self.confirm_var, "Ask before every risky OS command"),
         ]:
             tk.Checkbutton(
                 f,
@@ -608,15 +670,27 @@ class FreeDiveDesktopApp:
     def _save_settings(self) -> None:
         old_stt = self.settings.stt
         old_prov = self.settings.provider
-        self.settings.provider = self.provider_var.get().strip() or "ollama:qwen3-vl:4b-instruct"
+        self.settings.provider = self.provider_var.get().strip() or "ollama:qwen3-vl:8b-instruct"
         self.settings.stt = self.stt_var.get().strip() or "whisper:small"
         self.settings.stt_language = "en"
         self.engine.set_language("en")
         self.settings.hotkey = self.hk_var.get().strip() or "ctrl+space"
+        self.settings.cursor_speed = self.speed_var.get().strip() or "default"
         self.settings.speak_replies = bool(self.speak_var.get())
         self.settings.show_companion = bool(self.companion_var.get())
         self.settings.confirmations = bool(self.confirm_var.get())
+        self.settings.high_stakes_guard = bool(self.high_stakes_var.get())
+        self.settings.human_override = bool(self.override_var.get())
         self.settings.wake_word_only = bool(self.wake_word_var.get())
+        if re.match(r"^#[0-9a-fA-F]{6}$", self.ov_bg_var.get().strip()):
+            self.settings.overlay_bg_color = self.ov_bg_var.get().strip()
+        if re.match(r"^#[0-9a-fA-F]{6}$", self.ov_fg_var.get().strip()):
+            self.settings.overlay_text_color = self.ov_fg_var.get().strip()
+        try:
+            pct = max(35, min(100, int(self.ov_op_var.get().strip())))
+            self.settings.overlay_opacity = round(pct / 100.0, 2)
+        except Exception:
+            pass
         new_always_on = bool(self.always_on_var.get())
         new_autostart = bool(self.autostart_var.get())
         if new_autostart != self.settings.auto_start:
@@ -631,6 +705,8 @@ class FreeDiveDesktopApp:
         save_settings(self.settings)
         self.speaker.enabled = self.settings.speak_replies
         self.companion.set_enabled(self.settings.show_companion)
+        self.companion.set_speed(self.settings.cursor_speed)
+        self._apply_overlay_style()
         self.ptt.hotkey = self.settings.hotkey
         self._apply_always_on(new_always_on, persist=True)
         self._refresh_footer()
@@ -655,6 +731,40 @@ class FreeDiveDesktopApp:
             w.destroy()
         self.reply_lbl.pack_forget()
         self._position_popover()
+
+    def _apply_overlay_style(self) -> None:
+        self.guide_ink.set_style(
+            self.settings.overlay_bg_color,
+            self.settings.overlay_text_color,
+            self.settings.overlay_accent_color,
+            self.settings.overlay_opacity,
+        )
+        self.toast.set_style(
+            self.settings.overlay_bg_color,
+            self.settings.overlay_text_color,
+            self.settings.overlay_accent_color,
+            self.settings.overlay_opacity,
+        )
+
+    def _refresh_mute_pill(self) -> None:
+        if not hasattr(self, "mute_pill"):
+            return
+        if self.settings.mic_muted:
+            self.mute_pill.configure(text="🔇 Muted", fg="#FFFFFF", bg=ROSE)
+        else:
+            self.mute_pill.configure(text="🔊 Mic", fg=TEXT_MUTED, bg="#16241D")
+
+    def _toggle_mic_mute(self) -> None:
+        self.settings.mic_muted = not self.settings.mic_muted
+        if self.settings.mic_muted and self.mic.recording:
+            self.mic.stop()
+            self._draw_mic_button(False)
+        save_settings(self.settings)
+        self._refresh_mute_pill()
+        if self.settings.mic_muted:
+            self._set_header_status("Mic muted (text active)", AMBER)
+        else:
+            self._set_header_status("Always-On Ready" if self.settings.always_on_mic else "Waiting for you", EMERALD if self.settings.always_on_mic else AMBER)
 
     def _refresh_live_pill(self) -> None:
         on = bool(self.settings.always_on_mic and self.vad.running)
@@ -788,6 +898,19 @@ class FreeDiveDesktopApp:
 
     # -------------------------------------------------------- Voice & Input
 
+    def _try_resolve_pending_confirm(self, text: str) -> bool:
+        """Allow voice or text ('yes'/'confirm'/'approve' vs 'no'/'cancel') to answer a pending ConfirmPill."""
+        if not self.confirm_pill.active:
+            return False
+        low = re.sub(r"[^a-z\s]", "", (text or "").lower()).strip()
+        if low in ("yes", "yeah", "yep", "confirm", "approve", "ok", "okay", "go ahead", "do it", "proceed", "allow"):
+            self.confirm_pill.resolve_external(True)
+            return True
+        if low in ("no", "nope", "cancel", "stop", "deny", "abort", "dont", "do not"):
+            self.confirm_pill.resolve_external(False)
+            return True
+        return False
+
     def _submit_text(self) -> None:
         if self._has_placeholder:
             return
@@ -795,15 +918,21 @@ class FreeDiveDesktopApp:
         if not text:
             return
         self.ask_entry.delete(0, "end")
+        if self._try_resolve_pending_confirm(text):
+            return
         self.speaker.stop()
-        self.guide_ink.clear()
-        self._reset_now_card(text)
-        # Return keyboard focus to the user's target app before Drive mode acts!
-        if self.settings.mode == "drive" and self._last_user_hwnd:
-            focus_hwnd(self._last_user_hwnd)
+        # Mid-task steering: keep current card & steps intact when steering an active run!
+        if not self.engine.busy:
+            self.guide_ink.clear()
+            self._reset_now_card(text)
+            if self.settings.mode == "drive" and self._last_user_hwnd:
+                focus_hwnd(self._last_user_hwnd)
         self.engine.run_task(text, target_hwnd=self._last_user_hwnd)
 
     def _toggle_mic_button(self) -> None:
+        if self.settings.mic_muted:
+            self._toggle_mic_mute()
+            return
         if self.mic.recording:
             self._mic_toggled = False
             self._stop_listening_and_run()
@@ -812,7 +941,7 @@ class FreeDiveDesktopApp:
             self._start_listening()
 
     def _start_listening(self) -> None:
-        if self.mic.recording:
+        if self.settings.mic_muted or self.mic.recording:
             return
         self.speaker.stop()
         ok, err = self.mic.start()
@@ -856,6 +985,9 @@ class FreeDiveDesktopApp:
             self._set_header_status("Always-On Ready" if self.settings.always_on_mic else "Heard nothing", EMERALD if self.settings.always_on_mic else AMBER)
             self.companion.set_state("idle")
             return
+        # Voice confirmation approval ("Yes" / "Confirm" / "No" / "Cancel")
+        if self._try_resolve_pending_confirm(text):
+            return
         # Check 0ms Intent Gate before resetting the UI card so ignored ambient speech never flashes!
         norm_p = self.engine.normalize_english_intent(text)
         kind, _canned = self.engine.classify_intent(norm_p, from_vad=from_vad)
@@ -863,11 +995,13 @@ class FreeDiveDesktopApp:
             if self.settings.always_on_mic:
                 self._set_header_status("Always-On Ready", EMERALD)
             return
-        self.guide_ink.clear()
-        self._reset_now_card(text)
-        self._add_step_row(f'Heard "{text}"', "done", dt)
-        if self.settings.mode == "drive" and self._last_user_hwnd:
-            focus_hwnd(self._last_user_hwnd)
+        # Mid-task steering: keep current card & completed steps visible when steering!
+        if not self.engine.busy:
+            self.guide_ink.clear()
+            self._reset_now_card(text)
+            self._add_step_row(f'Heard "{text}"', "done", dt)
+            if self.settings.mode == "drive" and self._last_user_hwnd:
+                focus_hwnd(self._last_user_hwnd)
         self.engine.run_task(text, target_hwnd=self._last_user_hwnd, from_vad=from_vad)
 
     def _on_mic_level(self, level: float) -> None:
@@ -878,6 +1012,9 @@ class FreeDiveDesktopApp:
             self.mic.stop()
             self._draw_mic_button(False)
         self.speaker.stop()
+        self.confirm_pill.resolve_external(False)
+        self.guide_ink.clear_annotations()
+        self.toast.hide()
         self.engine.stop_current("stopped by user")
         self._set_header_status("Stopped", AMBER)
         self.companion.set_state("paused", "Stopped")
@@ -915,17 +1052,37 @@ class FreeDiveDesktopApp:
     def _cb_draw(self, verb: str, args: dict[str, Any]) -> None:
         def _u():
             if verb == "clear":
-                self.guide_ink.clear()
+                self.guide_ink.clear_annotations()
             elif verb == "point":
                 self.guide_ink.draw_point(args["x"], args["y"], args.get("label", ""))
             elif verb == "circle":
-                self.guide_ink.draw_circle(args["x"], args["y"], args["r"])
+                self.guide_ink.draw_circle(args["x"], args["y"], args["r"], args.get("label", ""))
             elif verb == "highlight":
-                self.guide_ink.draw_highlight(args["x"], args["y"], args["w"], args["h"])
+                self.guide_ink.highlight_bbox(args["x"], args["y"], args["w"], args["h"], args.get("label", ""))
             elif verb == "arrow":
-                self.guide_ink.draw_arrow(args["x1"], args["y1"], args["x2"], args["y2"])
+                self.guide_ink.draw_arrow(args["x1"], args["y1"], args["x2"], args["y2"], args.get("label", ""))
+            elif verb == "note":
+                self.guide_ink.show_note(args["x"], args["y"], args.get("text", ""))
             elif verb == "trail":
                 self.guide_ink.draw_flight_trail(args["x1"], args["y1"], args["x2"], args["y2"])
+
+        self.root.after(0, _u)
+
+    def _cb_style_change(self, style: dict[str, Any]) -> None:
+        def _u():
+            self._apply_overlay_style()
+            if hasattr(self, "ov_bg_var"):
+                self.ov_bg_var.set(self.settings.overlay_bg_color)
+                self.ov_fg_var.set(self.settings.overlay_text_color)
+                self.ov_op_var.set(str(int(round(self.settings.overlay_opacity * 100))))
+
+        self.root.after(0, _u)
+
+    def _cb_speed_change(self, speed: str) -> None:
+        def _u():
+            self.companion.set_speed(speed)
+            if hasattr(self, "speed_var"):
+                self.speed_var.set(speed)
 
         self.root.after(0, _u)
 
@@ -1012,6 +1169,10 @@ class FreeDiveDesktopApp:
             self.ptt.stop()
             self.speaker.stop()
             self.engine.shutdown()
+            self.companion.destroy()
+            self.guide_ink.destroy()
+            self.toast.destroy()
+            self.confirm_pill.destroy()
             if self._tray_icon:
                 self._tray_icon.stop()
         except Exception:

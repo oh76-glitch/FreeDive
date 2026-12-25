@@ -33,6 +33,12 @@ HOTKEY_PRESETS = [
     ("Alt+Space", "alt+space"),
 ]
 
+CURSOR_SPEED_PRESETS = [
+    ("Slow / Teaching", "slow"),
+    ("Default", "default"),
+    ("Fastest", "fastest"),
+]
+
 LANGUAGE_PRESETS = [
     ("English (en)", "en"),
 ]
@@ -69,10 +75,18 @@ class AppSettings:
     speak_replies: bool = True
     show_companion: bool = True
     confirmations: bool = False
+    high_stakes_guard: bool = True
+    human_override: bool = True
     always_on_mic: bool = False
+    mic_muted: bool = False
     wake_word_only: bool = False
     auto_start: bool = False
     gemini_boost: bool = True
+    cursor_speed: str = "default"  # slow | default | fastest
+    overlay_bg_color: str = "#111614"
+    overlay_text_color: str = "#F0FDF4"
+    overlay_accent_color: str = "#22C55E"
+    overlay_opacity: float = 0.94
     max_edge: int = 512
     api_keys: dict[str, str] = field(default_factory=dict)
 

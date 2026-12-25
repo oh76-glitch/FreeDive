@@ -38,8 +38,8 @@ from freefall.telemetry import Telemetry
 from freefall.types import Frame
 
 from .app_finder import APP_FINDER
-from .config_store import AppSettings
-from .fast_planner import FastOllamaPlanner, is_complex_task
+from .config_store import AppSettings, save_settings
+from .fast_planner import FastOllamaPlanner, is_complex_task, is_teach_request
 from .watcher import ScreenWatcher
 from .uia_bridge import (
     ScreenContext,
@@ -52,7 +52,15 @@ from .uia_bridge import (
     snapshot_elements_with_context,
     try_fast_uia_task,
 )
-from .win_helpers import copy_to_clipboard, ensure_ollama_running, focus_hwnd, open_target
+from .win_helpers import (
+    PhysicalInputOverride,
+    copy_to_clipboard,
+    ensure_ollama_running,
+    focus_hwnd,
+    mark_agent_input,
+    open_target,
+    parse_color_name,
+)
 
 
 def _friendly_step(cmd: Command) -> str:
@@ -114,6 +122,7 @@ class WindowsDesktopExecutor(Executor):
         on_draw: Callable[[str, dict[str, Any]], None],
         on_say: Callable[[str], None],
         on_step: Callable[[str, str, float], None],
+        cursor_speed: str = "default",
     ) -> None:
         super().__init__(backend, clock, killswitch, live=live)
         self.background = background
@@ -124,7 +133,11 @@ class WindowsDesktopExecutor(Executor):
         self.on_draw = on_draw
         self.on_say = on_say
         self.on_step = on_step
+        self.cursor_speed = cursor_speed
         self._virtual_pos: tuple[float, float] = cursor_position()
+
+    def _glide_delay(self) -> float:
+        return {"slow": 0.28, "default": 0.06, "fastest": 0.01}.get(self.cursor_speed, 0.06)
 
     def _map_xy(self, x: float, y: float, frame: Frame | None) -> tuple[float, float]:
         if frame is not None:
@@ -167,8 +180,9 @@ class WindowsDesktopExecutor(Executor):
             if frame is not None and frame.width:
                 m = Mapping.for_frame(frame)
                 r = r * (m.width_pt / max(1, frame.width))
-            self.on_fly(sx, sy, "Highlighting")
-            self.on_draw("circle", {"x": sx, "y": sy, "r": max(16.0, r)})
+            lbl = str(a.get("label", ""))
+            self.on_fly(sx, sy, lbl or "Highlighting")
+            self.on_draw("circle", {"x": sx, "y": sy, "r": max(16.0, r), "label": lbl})
             res = ExecResult(cmd, posted_t=self.clock.now())
             self.on_step(_friendly_step(cmd), "done", time.perf_counter() - t0)
             return res
@@ -176,8 +190,12 @@ class WindowsDesktopExecutor(Executor):
         if v == "highlight" and all(k in a for k in ("x", "y", "w", "h")):
             sx, sy = self._map_xy(a["x"], a["y"], frame)
             sx2, sy2 = self._map_xy(a["x"] + a["w"], a["y"] + a["h"], frame)
-            self.on_fly((sx + sx2) / 2, (sy + sy2) / 2, "Highlighting")
-            self.on_draw("highlight", {"x": sx, "y": sy, "w": max(10.0, sx2 - sx), "h": max(10.0, sy2 - sy)})
+            lbl = str(a.get("label", ""))
+            self.on_fly((sx + sx2) / 2, (sy + sy2) / 2, lbl or "Highlighting")
+            self.on_draw(
+                "highlight",
+                {"x": sx, "y": sy, "w": max(10.0, sx2 - sx), "h": max(10.0, sy2 - sy), "label": lbl},
+            )
             res = ExecResult(cmd, posted_t=self.clock.now())
             self.on_step(_friendly_step(cmd), "done", time.perf_counter() - t0)
             return res
@@ -185,8 +203,9 @@ class WindowsDesktopExecutor(Executor):
         if v == "arrow" and all(k in a for k in ("x1", "y1", "x2", "y2")):
             sx1, sy1 = self._map_xy(a["x1"], a["y1"], frame)
             sx2, sy2 = self._map_xy(a["x2"], a["y2"], frame)
-            self.on_fly(sx2, sy2, "Pointing")
-            self.on_draw("arrow", {"x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2})
+            lbl = str(a.get("label", ""))
+            self.on_fly(sx2, sy2, lbl or "Pointing")
+            self.on_draw("arrow", {"x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2, "label": lbl})
             res = ExecResult(cmd, posted_t=self.clock.now())
             self.on_step(_friendly_step(cmd), "done", time.perf_counter() - t0)
             return res
@@ -215,10 +234,11 @@ class WindowsDesktopExecutor(Executor):
             self._virtual_pos = (sx, sy)
             lbl = f'{info.name[:24]}'
             self.on_fly(sx, sy, lbl)
-            await asyncio.sleep(0.06)
+            await asyncio.sleep(self._glide_delay())
             if not self.live:
                 self.on_step(f'{_friendly_step(cmd)} "{info.name[:28]}" (dry-run)', "done", time.perf_counter() - t0)
                 return res
+            mark_agent_input(0.32)
             auto_enter = (
                 v == "el_type"
                 and any(k in (info.name or "").lower() for k in ("address", "search", "url", "omnibox", "query"))
@@ -385,6 +405,8 @@ class FreeDiveEngine:
         on_stt_ready: Callable[[str, bool, str], None],
         on_thought: Callable[[str], None] | None = None,
         on_watch_status: Callable[[bool, str], None] | None = None,
+        on_style_change: Callable[[dict[str, Any]], None] | None = None,
+        on_speed_change: Callable[[str], None] | None = None,
     ) -> None:
         self.settings = settings
         self.on_state = on_state
@@ -398,6 +420,8 @@ class FreeDiveEngine:
         self.on_stt_ready = on_stt_ready
         self.on_thought = on_thought
         self.on_watch_status = on_watch_status
+        self.on_style_change = on_style_change
+        self.on_speed_change = on_speed_change
 
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="freedive-engine")
@@ -419,6 +443,8 @@ class FreeDiveEngine:
         self._busy = False
         self._last_scroll: tuple[float, int, int] | None = None
         self._recent_turns: list[tuple[float, str, str]] = []
+        self._steering_lock = threading.Lock()
+        self._steering_queue: list[str] = []
         self._shutdown_evt = threading.Event()
         self._keepalive_started = False
 
@@ -762,6 +788,126 @@ class FreeDiveEngine:
             return []
         return [f'User: "{u}" -> {s}' for _ts, u, s in self._recent_turns[-2:]]
 
+    def steer_active_task(self, instruction: str) -> bool:
+        """Inject a live mid-task steering update ('No, the other file') without restarting the active task."""
+        clean = (instruction or "").strip()
+        if not clean or not self._busy:
+            return False
+        with self._steering_lock:
+            self._steering_queue.append(clean)
+        self.on_log(f"Steering active task: {clean!r}")
+        self.on_step(f'↳ Steered: "{clean[:38]}"', "done", 0.0)
+        return True
+
+    def pull_steering(self) -> list[str]:
+        with self._steering_lock:
+            items = list(self._steering_queue)
+            self._steering_queue.clear()
+        return items
+
+    def _try_handle_skydive_meta_command(self, norm_text: str) -> str | None:
+        """0ms natural commands for clearing annotations, customizing overlay style, and changing cursor speed."""
+        import re as _re
+
+        t = (norm_text or "").strip().rstrip("?.! ").strip()
+        low = _re.sub(r"\s+", " ", t.lower())
+
+        # 1. Clear annotations / drawings / notes
+        if _re.match(
+            r"^(?:(?:please|can\s+you|could\s+you)\s+)*"
+            r"(?:clear|hide|remove|dismiss)\s+(?:all\s+)?(?:the\s+)?"
+            r"(?:annotations?|marks?|drawings?|ink|highlights?|circles?|arrows?|notes?|overlays?)$",
+            low,
+        ):
+            self.on_draw("clear", {})
+            return "Cleared all on-screen annotations."
+
+        # 2. Customize cursor speed ("set cursor speed to slow", "move faster", "teaching speed")
+        m_spd = _re.match(
+            r"^(?:(?:please|can\s+you|could\s+you)\s+)*"
+            r"(?:(?:set|change|make)\s+(?:the\s+)?(?:cursor|mouse|pointer)\s+speed\s+(?:to\s+)?|"
+            r"(?:move|go|click)\s+)(slow|slower|teaching|default|normal|medium|fast|faster|fastest|instant)$",
+            low,
+        )
+        if m_spd:
+            tok = m_spd.group(1)
+            new_spd = "slow" if tok in ("slow", "slower", "teaching") else (
+                "fastest" if tok in ("fast", "faster", "fastest", "instant") else "default"
+            )
+            self.settings.cursor_speed = new_spd
+            save_settings(self.settings)
+            if self.on_speed_change:
+                self.on_speed_change(new_spd)
+            lbl = {"slow": "Slow / Teaching", "default": "Default", "fastest": "Fastest"}[new_spd]
+            return f"Cursor speed set to {lbl}."
+
+        # 3. Reset overlay colors
+        if _re.match(r"^(?:reset|restore)\s+(?:the\s+)?overlay(?:\s+(?:colors?|style|theme))?$", low):
+            self.settings.overlay_bg_color = "#111614"
+            self.settings.overlay_text_color = "#F0FDF4"
+            self.settings.overlay_accent_color = "#22C55E"
+            self.settings.overlay_opacity = 0.94
+            save_settings(self.settings)
+            if self.on_style_change:
+                self.on_style_change({
+                    "bg": self.settings.overlay_bg_color,
+                    "text": self.settings.overlay_text_color,
+                    "accent": self.settings.overlay_accent_color,
+                    "opacity": self.settings.overlay_opacity,
+                })
+            return "Reset overlay colors to FreeDive Emerald."
+
+        # 4. Change overlay background / text / accent color ("change the text background to dark gray")
+        m_col = _re.match(
+            r"^(?:(?:please|can\s+you|could\s+you)\s+)*"
+            r"(?:change|set|make)\s+(?:the\s+)?(?:overlay\s+|note\s+|annotation\s+)?"
+            r"(text\s+background|background|bg|text|font|accent|border|highlight)(?:\s+color)?\s+(?:to\s+|be\s+)?(.+)$",
+            low,
+        )
+        if m_col:
+            prop = m_col.group(1).strip()
+            hex_c = parse_color_name(m_col.group(2))
+            if hex_c:
+                if "background" in prop or prop == "bg":
+                    self.settings.overlay_bg_color = hex_c
+                    what = "overlay background"
+                elif prop in ("text", "font"):
+                    self.settings.overlay_text_color = hex_c
+                    what = "overlay text"
+                else:
+                    self.settings.overlay_accent_color = hex_c
+                    what = "overlay accent"
+                save_settings(self.settings)
+                if self.on_style_change:
+                    self.on_style_change({
+                        "bg": self.settings.overlay_bg_color,
+                        "text": self.settings.overlay_text_color,
+                        "accent": self.settings.overlay_accent_color,
+                        "opacity": self.settings.overlay_opacity,
+                    })
+                return f"Updated {what} color to {m_col.group(2).strip()}."
+
+        # 5. Change overlay opacity ("set overlay opacity to 80%")
+        m_op = _re.match(
+            r"^(?:(?:please|can\s+you|could\s+you)\s+)*"
+            r"(?:change|set|make)\s+(?:the\s+)?(?:overlay|note|text)\s+opacity\s+(?:to\s+)?(\d{2,3})\s*%?$",
+            low,
+        )
+        if m_op:
+            pct = max(35, min(100, int(m_op.group(1))))
+            self.settings.overlay_opacity = round(pct / 100.0, 2)
+            save_settings(self.settings)
+            if self.on_style_change:
+                self.on_style_change({
+                    "bg": self.settings.overlay_bg_color,
+                    "text": self.settings.overlay_text_color,
+                    "accent": self.settings.overlay_accent_color,
+                    "opacity": self.settings.overlay_opacity,
+                })
+            return f"Set overlay opacity to {pct}%."
+
+        return None
+
     def run_task(self, text: str, target_hwnd: int = 0, *, from_vad: bool = False) -> None:
         clean = (text or "").strip()
         if not clean:
@@ -772,19 +918,35 @@ class FreeDiveEngine:
             self.on_log(f"IntentGate ignored: {clean!r}")
             return
         if intent_kind == "stop":
+            self.pull_steering()
             self.stop_current("stopped by voice")
+            self.on_draw("clear", {})
             self.on_step("Stopped", "done", 0.0)
             self.on_state("paused", "Stopped")
             self.on_task_done("stopped", canned)
             return
+        # 0ms Skydive overlay/speed/annotation commands work even mid-task without interrupting!
+        meta_reply = self._try_handle_skydive_meta_command(norm_preview)
+        if meta_reply is not None:
+            self.on_say(meta_reply)
+            self.on_step(meta_reply, "done", 0.0)
+            if not self._busy:
+                self.on_state("done", "Done")
+                self.on_task_done("done", meta_reply)
+            return
         if intent_kind == "chat":
             self.on_say(canned)
             self.on_step(canned, "done", 0.0)
-            self.on_state("done", "Done")
-            self.on_task_done("done", canned)
+            if not self._busy:
+                self.on_state("done", "Done")
+                self.on_task_done("done", canned)
             return
-        # Signal any active run to stop immediately; _run_task_serialized awaits
-        # self._run_lock so the previous run's acting.lock is 100% released first.
+        # Mid-Task Steering: if a task is ALREADY running, inject steering instead of restarting from scratch!
+        if self._busy:
+            self.steer_active_task(norm_preview)
+            return
+        # Clear any stale steering queue before launching a fresh task
+        self.pull_steering()
         self.stop_current("replaced by new request")
         fut = asyncio.run_coroutine_threadsafe(
             self._run_task_serialized(clean, target_hwnd), self._loop
@@ -858,6 +1020,10 @@ class FreeDiveEngine:
         import re as _re
 
         norm_task = self.normalize_english_intent(task_text)
+        # Natural Teach Mode detection ("show me where X is", "highlight settings", "where is the Save button")
+        if not guide and is_teach_request(norm_task):
+            guide = True
+            live = False
 
         # Strip casual conversational fillers (leading AND trailing politeness) for Tier 0 single-action matching
         clean_cmd = _re.sub(
@@ -1421,8 +1587,6 @@ class FreeDiveEngine:
                 return
 
             async def _get_fast_elements(frame: Frame, disp, cur_hwnd: int = 0):
-                if guide:
-                    return None, "", 0, ScreenContext()
                 try:
                     table, infos, win, ctx = await asyncio.to_thread(
                         snapshot_elements_with_context,
@@ -1453,6 +1617,27 @@ class FreeDiveEngine:
                     pass
                 return None, "", 0, ScreenContext()
 
+            async def _confirm_high_stakes(action_desc: str, reason: str) -> bool:
+                fut: asyncio.Future[bool] = self._loop.create_future()
+                self.on_state("paused", f"Confirm: {action_desc[:26]}")
+                self.on_say(f"Confirm before I proceed: {reason}. Say yes or press Enter.")
+
+                def _done(allowed: bool) -> None:
+                    if not fut.done():
+                        self._loop.call_soon_threadsafe(fut.set_result, allowed)
+
+                self.on_confirm_request(action_desc, reason, _done)
+                try:
+                    allowed = await asyncio.wait_for(fut, timeout=35.0)
+                except Exception:
+                    allowed = False
+                if allowed:
+                    self.on_state("working", "Approved — continuing…")
+                else:
+                    self.on_step(f"Cancelled: {action_desc[:34]}", "error", 0.0)
+                return allowed
+
+            executor.cursor_speed = self.settings.cursor_speed
             model_name = self.settings.provider.split(":", 1)[1].strip()
             recent_ctx = self._get_recent_context(norm_task)
             recent_act = (
@@ -1468,6 +1653,23 @@ class FreeDiveEngine:
                 self.on_say(txt)
 
             executor.on_say = _tracked_say
+
+            # Instant Human Override Watcher: yields control immediately on physical input!
+            override_watcher: PhysicalInputOverride | None = None
+            if live and self.settings.human_override:
+                def _on_human_override(why: str) -> None:
+                    if not killswitch.stopped:
+                        killswitch.trigger(f"human override ({why})")
+                        self.on_step(f"Paused — you took over ({why})", "done", 0.0)
+                        self.on_state("paused", "Paused (you took over)")
+
+                # In Drive mode watch mouse + keyboard; in Background mode keep user's mouse free!
+                override_watcher = PhysicalInputOverride(
+                    on_override=_on_human_override,
+                    watch_mouse=not background,
+                    watch_keys=not background,
+                ).start()
+
             try:
                 status, summary = await self._fast_planner.run(
                     model=model_name,
@@ -1485,6 +1687,9 @@ class FreeDiveEngine:
                     on_state=self.on_state,
                     on_step=self.on_step,
                     on_thought=self.on_thought,
+                    pull_steering=self.pull_steering,
+                    on_confirm_high_stakes=_confirm_high_stakes,
+                    high_stakes_guard=self.settings.high_stakes_guard,
                 )
                 if status == "done":
                     self._record_recent(norm_task, summary)
@@ -1511,6 +1716,8 @@ class FreeDiveEngine:
                 self.on_state("error", str(exc)[:34])
                 self.on_task_done("error", str(exc))
             finally:
+                if override_watcher is not None:
+                    override_watcher.stop()
                 executor.release_all()
                 self._current_kill = None
                 self._busy = False

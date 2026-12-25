@@ -57,8 +57,11 @@ class CompanionOverlay:
         self.state = "idle"  # idle | listening | thinking | working | paused | error | done
         self.label = ""
         self.mic_level = 0.0
+        self.cursor_speed = "default"  # slow | default | fastest
         self._phase = 0.0
         self._state_t = time.monotonic()
+        self._destroyed = False
+        self._top_hwnd = 0
 
         cx, cy = get_cursor_pos()
         self._x = float(cx + 22)
@@ -90,10 +93,22 @@ class CompanionOverlay:
         import ctypes
 
         top_hwnd = ctypes.windll.user32.GetParent(hwnd) or hwnd
+        self._top_hwnd = top_hwnd
         make_click_through(top_hwnd, click_through=True, tool_window=True)
         exclude_from_capture(top_hwnd)
 
         self._tick()
+
+    def set_speed(self, speed: str) -> None:
+        s = (speed or "default").strip().lower()
+        self.cursor_speed = s if s in ("slow", "default", "fastest") else "default"
+
+    def destroy(self) -> None:
+        self._destroyed = True
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
@@ -127,6 +142,8 @@ class CompanionOverlay:
             self.win.deiconify()
 
     def _tick(self) -> None:
+        if self._destroyed:
+            return
         if self.enabled:
             now = time.monotonic()
             self._phase += 0.14
@@ -143,19 +160,22 @@ class CompanionOverlay:
                 self._target_x = None
                 self._target_y = None
 
-            # Determine desired screen position
+            # Customizable cursor speed presets (Slow / Teaching | Default | Fastest)
+            speed_lerp = {"slow": 0.11, "default": 0.28, "fastest": 0.74}.get(self.cursor_speed, 0.28)
+            idle_lerp = {"slow": 0.10, "default": 0.16, "fastest": 0.35}.get(self.cursor_speed, 0.16)
+
             if self._target_x is not None and self._target_y is not None:
                 dx, dy = self._target_x, self._target_y
-                lerp = 0.28
+                lerp = speed_lerp
             else:
                 mx, my = get_cursor_pos()
                 dx, dy = float(mx + 26), float(my + 26)
-                lerp = 0.16 if self.state == "idle" else 0.22
+                lerp = idle_lerp if self.state == "idle" else min(0.45, speed_lerp)
 
             self._x += (dx - self._x) * lerp
             self._y += (dy - self._y) * lerp
 
-            # Allow the companion orb to glide freely across all monitors (virtual desktop)
+            # Allow the companion orb to glide freely across all monitors (including negative virtual coords!)
             import ctypes
 
             u32 = ctypes.windll.user32
@@ -165,7 +185,11 @@ class CompanionOverlay:
             vh = u32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
             wx = int(max(vl - 40, min(vl + vw - self.WIN_W + 40, self._x - self.ORB_CX)))
             wy = int(max(vt - 10, min(vt + vh - self.WIN_H + 20, self._y - self.ORB_CY)))
-            self.win.geometry(f"+{wx}+{wy}")
+            if (wx < 0 or wy < 0) and self._top_hwnd:
+                # SetWindowPos handles negative left/top monitor coordinates reliably on Windows
+                u32.SetWindowPos(self._top_hwnd, -1, wx, wy, self.WIN_W, self.WIN_H, 0x0010 | 0x0001)
+            else:
+                self.win.geometry(f"+{wx}+{wy}")
 
             self._redraw(now)
 
@@ -271,12 +295,113 @@ class CompanionOverlay:
             )
 
 
+class FloatingNoteCard:
+    """Individual dismissible on-screen Skydive annotation note card (always-on-top, capture-excluded)."""
+
+    def __init__(
+        self,
+        root: tk.Tk,
+        x: float,
+        y: float,
+        text: str,
+        *,
+        bg_color: str = PILL_BG,
+        text_color: str = TEXT_PRIMARY,
+        accent_color: str = GREEN,
+        opacity: float = 0.94,
+        on_close: Callable[["FloatingNoteCard"], None] | None = None,
+    ) -> None:
+        self.root = root
+        self._on_close = on_close
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        try:
+            self.win.attributes("-alpha", max(0.35, min(1.0, float(opacity))))
+        except Exception:
+            pass
+        self.win.configure(bg=accent_color)
+
+        self._inner = tk.Frame(self.win, bg=bg_color, padx=11, pady=8)
+        self._inner.pack(padx=1, pady=1)
+
+        self._hdr = tk.Frame(self._inner, bg=bg_color)
+        self._hdr.pack(fill="x")
+        self._badge = tk.Label(self._hdr, text="● Note", fg=accent_color, bg=bg_color, font=("Segoe UI Semibold", 8))
+        self._badge.pack(side="left")
+        self._close_btn = tk.Label(
+            self._hdr, text="✕", fg=TEXT_MUTED, bg=bg_color, font=("Segoe UI Semibold", 9), cursor="hand2", padx=4
+        )
+        self._close_btn.pack(side="right")
+        self._close_btn.bind("<Button-1>", lambda _e: self.dismiss())
+
+        self._body = tk.Label(
+            self._inner,
+            text=text[:260],
+            fg=text_color,
+            bg=bg_color,
+            font=("Segoe UI", 9),
+            wraplength=260,
+            justify="left",
+            anchor="w",
+        )
+        self._body.pack(anchor="w", pady=(4, 0))
+
+        self.win.update_idletasks()
+        import ctypes
+
+        u32 = ctypes.windll.user32
+        vl = int(u32.GetSystemMetrics(76))
+        vt = int(u32.GetSystemMetrics(77))
+        vw = int(u32.GetSystemMetrics(78)) or 1920
+        vh = int(u32.GetSystemMetrics(79)) or 1080
+        w = self.win.winfo_reqwidth()
+        h = self.win.winfo_reqheight()
+        px = int(max(vl + 12, min(vl + vw - w - 12, x + 16)))
+        py = int(max(vt + 12, min(vt + vh - h - 12, y - h // 2)))
+        hwnd = self.win.winfo_id()
+        top_hwnd = u32.GetParent(hwnd) or hwnd
+        if px < 0 or py < 0:
+            u32.SetWindowPos(top_hwnd, -1, px, py, w, h, 0x0010 | 0x0001)
+        else:
+            self.win.geometry(f"+{px}+{py}")
+        exclude_from_capture(top_hwnd)
+
+    def apply_style(self, bg_color: str, text_color: str, accent_color: str, opacity: float) -> None:
+        try:
+            self.win.configure(bg=accent_color)
+            self.win.attributes("-alpha", max(0.35, min(1.0, float(opacity))))
+            for w in (self._inner, self._hdr):
+                w.configure(bg=bg_color)
+            self._badge.configure(fg=accent_color, bg=bg_color)
+            self._close_btn.configure(bg=bg_color)
+            self._body.configure(fg=text_color, bg=bg_color)
+        except Exception:
+            pass
+
+    def dismiss(self) -> None:
+        cb = self._on_close
+        self._on_close = None
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        if cb:
+            cb(self)
+
+
 class GuideInkOverlay:
-    """Full-screen click-through canvas for Guide mode drawings (point, circle, arrow, highlight)."""
+    """Full virtual-desktop click-through Skydive teaching & annotation overlay."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self._items: list[tuple[str, tuple]] = []
+        self._notes: list[FloatingNoteCard] = []
+        self._bg_color = PILL_BG
+        self._text_color = TEXT_PRIMARY
+        self._accent_color = GREEN
+        self._opacity = 0.94
+
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
@@ -304,40 +429,130 @@ class GuideInkOverlay:
         exclude_from_capture(top_hwnd)
         self.win.withdraw()
 
-    def clear(self) -> None:
+    def set_style(self, bg_color: str, text_color: str, accent_color: str, opacity: float) -> None:
+        self._bg_color = bg_color or PILL_BG
+        self._text_color = text_color or TEXT_PRIMARY
+        self._accent_color = accent_color or GREEN
+        self._opacity = max(0.35, min(1.0, float(opacity or 0.94)))
+        for note in list(self._notes):
+            note.apply_style(self._bg_color, self._text_color, self._accent_color, self._opacity)
+
+    def _draw_label_pill(self, lx: float, ly: float, label: str) -> None:
+        if not label:
+            return
+        tw = max(76, min(300, len(label) * 7 + 26))
+        _rounded_rect(
+            self.canvas,
+            lx,
+            ly,
+            lx + tw,
+            ly + 30,
+            10,
+            fill=self._bg_color,
+            outline=self._accent_color,
+            width=1.8,
+        )
+        self.canvas.create_text(
+            lx + 12,
+            ly + 15,
+            text=label[:40],
+            anchor="w",
+            fill=self._text_color,
+            font=("Segoe UI Semibold", 9),
+        )
+
+    def clear_annotations(self) -> None:
         self._items.clear()
-        self.canvas.delete("all")
-        self.win.withdraw()
+        for note in list(self._notes):
+            note.dismiss()
+        self._notes.clear()
+        try:
+            self.canvas.delete("all")
+            self.win.withdraw()
+        except Exception:
+            pass
+
+    def clear(self) -> None:
+        self.clear_annotations()
+
+    def destroy(self) -> None:
+        self.clear_annotations()
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+    def show_note(self, x: float, y: float, text: str) -> FloatingNoteCard:
+        def _rm(n: FloatingNoteCard) -> None:
+            if n in self._notes:
+                self._notes.remove(n)
+
+        card = FloatingNoteCard(
+            self.root,
+            x,
+            y,
+            text,
+            bg_color=self._bg_color,
+            text_color=self._text_color,
+            accent_color=self._accent_color,
+            opacity=self._opacity,
+            on_close=_rm,
+        )
+        self._notes.append(card)
+        # Keep at most 5 simultaneous on-screen sticky notes
+        while len(self._notes) > 5:
+            oldest = self._notes.pop(0)
+            oldest.dismiss()
+        return card
 
     def draw_point(self, x: float, y: float, label: str = "") -> None:
         self.win.deiconify()
         x, y = x - self._vx, y - self._vy
         r = 16
-        self.canvas.create_oval(x - r, y - r, x + r, y + r, outline=CORAL, width=3)
-        self.canvas.create_oval(x - 5, y - 5, x + 5, y + 5, fill=CORAL, outline="#FFFFFF", width=1.5)
+        self.canvas.create_oval(x - r, y - r, x + r, y + r, outline=self._accent_color, width=3)
+        self.canvas.create_oval(x - 5, y - 5, x + 5, y + 5, fill=self._accent_color, outline="#FFFFFF", width=1.5)
         if label:
-            tw = max(70, min(280, len(label) * 7 + 24))
-            bx1 = x + 20
-            by1 = y - 16
-            _rounded_rect(self.canvas, bx1, by1, bx1 + tw, by1 + 30, 10, fill=PILL_BG, outline=CORAL, width=1.5)
-            self.canvas.create_text(
-                bx1 + 12, by1 + 15, text=label[:36], anchor="w", fill=TEXT_PRIMARY, font=("Segoe UI Semibold", 9)
-            )
+            self._draw_label_pill(x + 20, y - 16, label)
 
-    def draw_circle(self, x: float, y: float, r: float) -> None:
+    def draw_circle(self, x: float, y: float, r: float, label: str = "") -> None:
         self.win.deiconify()
         x, y = x - self._vx, y - self._vy
-        self.canvas.create_oval(x - r, y - r, x + r, y + r, outline=CORAL, width=4)
+        rr = max(14.0, float(r))
+        self.canvas.create_oval(x - rr - 3, y - rr - 3, x + rr + 3, y + rr + 3, outline="#14532D", width=2)
+        self.canvas.create_oval(x - rr, y - rr, x + rr, y + rr, outline=self._accent_color, width=4)
+        if label:
+            self._draw_label_pill(x + rr + 10, y - 15, label)
 
-    def draw_highlight(self, x: float, y: float, w: float, h: float) -> None:
+    def highlight_bbox(self, x: float, y: float, w: float, h: float, label: str = "") -> None:
         self.win.deiconify()
         x, y = x - self._vx, y - self._vy
-        self.canvas.create_rectangle(x, y, x + w, y + h, outline=AMBER, width=4)
+        pad = 4
+        _rounded_rect(
+            self.canvas,
+            x - pad,
+            y - pad,
+            x + max(12.0, w) + pad,
+            y + max(12.0, h) + pad,
+            8,
+            fill="",
+            outline=self._accent_color,
+            width=3.5,
+        )
+        if label:
+            ly = y - 38 if y > 48 else y + max(12.0, h) + 10
+            self._draw_label_pill(x, ly, label)
 
-    def draw_arrow(self, x1: float, y1: float, x2: float, y2: float) -> None:
+    def draw_highlight(self, x: float, y: float, w: float, h: float, label: str = "") -> None:
+        self.highlight_bbox(x, y, w, h, label=label)
+
+    def draw_arrow(self, x1: float, y1: float, x2: float, y2: float, label: str = "") -> None:
         self.win.deiconify()
         x1, y1, x2, y2 = x1 - self._vx, y1 - self._vy, x2 - self._vx, y2 - self._vy
-        self.canvas.create_line(x1, y1, x2, y2, fill=CORAL, width=4, arrow=tk.LAST, arrowshape=(14, 18, 6))
+        self.canvas.create_line(
+            x1, y1, x2, y2, fill=self._accent_color, width=4, arrow=tk.LAST, arrowshape=(14, 18, 6)
+        )
+        if label:
+            self._draw_label_pill(x1 - 10, y1 - 34, label)
 
     def draw_flight_trail(self, x1: float, y1: float, x2: float, y2: float, ttl_ms: int = 1350) -> None:
         """Draw a fading dashed emerald flight trail and target click ring across all monitors."""
@@ -372,7 +587,7 @@ class GuideInkOverlay:
 
 
 class AnswerToast:
-    """Floating speech-bubble reply card shown near bottom-right when Freefall says something."""
+    """Customizable floating on-screen text reply card (Skydive-style non-blocking feedback)."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -383,18 +598,19 @@ class AnswerToast:
         self.win.configure(bg=PILL_BORDER)
         self.win.withdraw()
 
-        inner = tk.Frame(self.win, bg=PILL_BG, padx=14, pady=10)
-        inner.pack(padx=1, pady=1)
+        self._inner = tk.Frame(self.win, bg=PILL_BG, padx=14, pady=10)
+        self._inner.pack(padx=1, pady=1)
 
-        hdr = tk.Frame(inner, bg=PILL_BG)
-        hdr.pack(fill="x")
-        tk.Label(hdr, text="● FreeDive", fg=CORAL, bg=PILL_BG, font=("Segoe UI Semibold", 9)).pack(side="left")
-        close_btn = tk.Label(hdr, text="✕", fg=TEXT_MUTED, bg=PILL_BG, font=("Segoe UI", 9), cursor="hand2")
-        close_btn.pack(side="right")
-        close_btn.bind("<Button-1>", lambda _e: self.hide())
+        self._hdr = tk.Frame(self._inner, bg=PILL_BG)
+        self._hdr.pack(fill="x")
+        self._brand_lbl = tk.Label(self._hdr, text="● FreeDive", fg=CORAL, bg=PILL_BG, font=("Segoe UI Semibold", 9))
+        self._brand_lbl.pack(side="left")
+        self._close_btn = tk.Label(self._hdr, text="✕", fg=TEXT_MUTED, bg=PILL_BG, font=("Segoe UI", 9), cursor="hand2")
+        self._close_btn.pack(side="right")
+        self._close_btn.bind("<Button-1>", lambda _e: self.hide())
 
         self.msg_lbl = tk.Label(
-            inner,
+            self._inner,
             text="",
             fg=TEXT_PRIMARY,
             bg=PILL_BG,
@@ -411,7 +627,22 @@ class AnswerToast:
         top_hwnd = ctypes.windll.user32.GetParent(hwnd) or hwnd
         exclude_from_capture(top_hwnd)
 
-    def show(self, text: str, duration_ms: int = 9000) -> None:
+    def set_style(self, bg_color: str, text_color: str, accent_color: str, opacity: float) -> None:
+        bg = bg_color or PILL_BG
+        fg = text_color or TEXT_PRIMARY
+        ac = accent_color or CORAL
+        try:
+            self.win.configure(bg=ac)
+            self.win.attributes("-alpha", max(0.35, min(1.0, float(opacity or 0.94))))
+            self._inner.configure(bg=bg)
+            self._hdr.configure(bg=bg)
+            self._brand_lbl.configure(fg=ac, bg=bg)
+            self._close_btn.configure(bg=bg)
+            self.msg_lbl.configure(fg=fg, bg=bg)
+        except Exception:
+            pass
+
+    def show(self, text: str, duration_ms: int = 9000, *, avoid_popover: bool = True) -> None:
         if self._hide_after:
             try:
                 self.root.after_cancel(self._hide_after)
@@ -423,16 +654,32 @@ class AnswerToast:
         wl, wt, wr, wb = get_work_area()
         w = self.win.winfo_reqwidth()
         h = self.win.winfo_reqheight()
-        self.win.geometry(f"+{wr - w - 20}+{wb - h - 20}")
+        ty = wb - h - 20
+        # Position cleanly above popover when popover is visible so they never overlap!
+        if avoid_popover:
+            try:
+                if self.root.state() != "withdrawn":
+                    py = self.root.winfo_y()
+                    if py > wt + h + 24:
+                        ty = py - h - 12
+            except Exception:
+                pass
+        self.win.geometry(f"+{wr - w - 20}+{ty}")
         self.win.deiconify()
         self._hide_after = self.root.after(duration_ms, self.hide)
 
     def hide(self) -> None:
         self.win.withdraw()
 
+    def destroy(self) -> None:
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
 
 class ConfirmPill:
-    """Clickable floating confirmation pill before risky actions (Cancel / Now + countdown)."""
+    """High-stakes confirmation banner supporting Click, Enter/Esc keys, AND voice Yes/No approval."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -445,12 +692,22 @@ class ConfirmPill:
         self.win.attributes("-topmost", True)
         self.win.configure(bg=AMBER)
         self.win.withdraw()
+        self.win.bind("<Return>", lambda _e: self._resolve(True))
+        self.win.bind("<Escape>", lambda _e: self._resolve(False))
 
         frame = tk.Frame(self.win, bg=PILL_BG, padx=14, pady=10)
         frame.pack(padx=1, pady=1)
 
+        tk.Label(
+            frame,
+            text="⚠ High-Stakes Action — Confirm to Proceed",
+            fg=AMBER,
+            bg=PILL_BG,
+            font=("Segoe UI Semibold", 8),
+        ).pack(anchor="w")
+
         self.title_lbl = tk.Label(frame, text="", fg=TEXT_PRIMARY, bg=PILL_BG, font=("Segoe UI Semibold", 10))
-        self.title_lbl.pack(anchor="w")
+        self.title_lbl.pack(anchor="w", pady=(2, 0))
 
         self.reason_lbl = tk.Label(
             frame, text="", fg=TEXT_MUTED, bg=PILL_BG, font=("Segoe UI", 9), wraplength=340, justify="left"
@@ -465,9 +722,9 @@ class ConfirmPill:
 
         now_btn = tk.Button(
             btns,
-            text="Allow Now",
+            text='Approve (Enter / "Yes")',
             bg=CORAL,
-            fg="#FFFFFF",
+            fg="#052E16",
             activebackground="#16A34A",
             activeforeground="#FFFFFF",
             relief="flat",
@@ -481,7 +738,7 @@ class ConfirmPill:
 
         cancel_btn = tk.Button(
             btns,
-            text="Cancel",
+            text="Cancel (Esc)",
             bg="#262932",
             fg=TEXT_PRIMARY,
             activebackground="#343844",
@@ -502,21 +759,42 @@ class ConfirmPill:
         top_hwnd = ctypes.windll.user32.GetParent(hwnd) or hwnd
         exclude_from_capture(top_hwnd)
 
+    @property
+    def active(self) -> bool:
+        return self._callback is not None
+
+    def resolve_external(self, allowed: bool) -> bool:
+        """Resolve an active confirmation from voice ('yes'/'confirm'/'no'/'cancel') or text."""
+        if self._callback is None:
+            return False
+        self._resolve(allowed)
+        return True
+
     def ask(self, action_text: str, reason: str, callback: Callable[[bool], None], timeout_s: int = 30) -> None:
         self._callback = callback
         self._remaining = timeout_s
         self.title_lbl.configure(text=action_text)
-        self.reason_lbl.configure(text=f"Confirm risky action: {reason}")
+        self.reason_lbl.configure(text=f"{reason} — click Approve, press Enter, or say \"Yes\".")
         self._update_timer_label()
         self.win.update_idletasks()
         wl, wt, wr, wb = get_work_area()
         w = self.win.winfo_reqwidth()
         h = self.win.winfo_reqheight()
-        # Show right near bottom-right above the Freefall popover where the user is looking
         self.win.geometry(f"+{wr - w - 24}+{max(wt + 40, wb - h - 380)}")
         self.win.deiconify()
         self.win.lift()
+        try:
+            self.win.focus_force()
+        except Exception:
+            pass
         self._schedule_tick()
+
+    def destroy(self) -> None:
+        self._resolve(False)
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
 
     def _update_timer_label(self) -> None:
         self.timer_lbl.configure(text=f"Auto-cancels in {self._remaining}s")

@@ -130,6 +130,61 @@ def _is_own_window(hwnd: int) -> bool:
     return t in ("freedive", "freefall", "tk")
 
 
+_TEACH_INTENT_RE = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you|would\s+you)\s+)*"
+    r"(?:show\s+me\s+(?:where|how\s+to)|where\s+is\s+(?:the|my)|point\s+(?:out|to|at)\b|"
+    r"highlight\s+(?:the|where)\b|circle\s+(?:the|where)\b|teach\s+me\s+(?:how|where)\b|guide\s+me\s+to\b)",
+    re.I,
+)
+
+
+def is_teach_request(task_text: str) -> bool:
+    """Detect natural Teach/Show-Me requests ('show me where X is', 'highlight the Save button')."""
+    return bool(_TEACH_INTENT_RE.search((task_text or "").strip()))
+
+
+_HIGH_STAKES_SEND_RE = re.compile(
+    r"\b(?:send(?:\s+(?:message|email|mail|now|reply))?|post(?:\s+(?:now|comment|reply))?|publish|reply\s+all)\b",
+    re.I,
+)
+_HIGH_STAKES_PAY_RE = re.compile(
+    r"\b(?:buy\s+now|place\s+(?:your\s+)?order|complete\s+purchase|pay\s+now|checkout|"
+    r"confirm\s+(?:order|payment|purchase)|submit\s+(?:order|payment|application|form))\b",
+    re.I,
+)
+_HIGH_STAKES_DEL_RE = re.compile(
+    r"\b(?:delete\s+permanently|permanently\s+delete|empty\s+recycle|delete\s+account|"
+    r"erase\s+all|remove\s+permanently|delete\s+forever|delete\s+all)\b",
+    re.I,
+)
+_MAIL_CHAT_WIN_RE = re.compile(r"\b(?:outlook|gmail|mail|whatsapp|discord|teams|slack|telegram|messages)\b", re.I)
+
+
+def detect_high_stakes_action(cmd: Command, el_name: str = "", window_title: str = "") -> str | None:
+    """Return a plain-English risk reason if `cmd` is high-stakes (send/buy/submit/permanent delete), else None."""
+    v = cmd.verb
+    a = cmd.args or {}
+    el_low = (el_name or "").strip().lower()
+    win_low = (window_title or "").strip().lower()
+
+    if v == "el_press" and el_low:
+        if _HIGH_STAKES_DEL_RE.search(el_low):
+            return f'Permanently deleting via "{el_name[:40]}"'
+        if _HIGH_STAKES_PAY_RE.search(el_low):
+            return f'Submitting purchase or form via "{el_name[:40]}"'
+        if _HIGH_STAKES_SEND_RE.search(el_low) and (_MAIL_CHAT_WIN_RE.search(win_low) or "send" in el_low):
+            return f'Sending email or message via "{el_name[:40]}"'
+
+    if v == "press":
+        keys = "+".join(str(k).lower() for k in (a.get("keys") or []))
+        if keys in ("shift+delete", "shift+del"):
+            return "Permanently deleting selected file(s) (Shift+Delete)"
+        if keys in ("ctrl+return", "ctrl+enter") and _MAIL_CHAT_WIN_RE.search(win_low):
+            return f'Sending message/email in "{window_title[:36]}" (Ctrl+Enter)'
+
+    return None
+
+
 # --- Task Complexity Detector ---
 _SEQ_RE = re.compile(
     r"\b(?:and\s+then|after\s+that|then|next\s+step|finally|followed\s+by|once\s+it|when\s+it|before\s+you)\b",
@@ -259,11 +314,32 @@ VISION_ADDENDUM = (
     "Click the exact visual center of the target."
 )
 
-_GUIDE_SYSTEM_PROMPT = """You guide a user on Windows without clicking. Reply ONLY with command lines on a 0-1000 grid:
+_TEACH_UIA_PROMPT = """You are FreeDive in TEACH / ANNOTATE mode (Skydive visual co-pilot). NEVER click, type, or modify anything — ONLY draw visual annotations pointing out targets on screen!
+Always start with ONE concise `think:` line, then emit 1–2 annotation commands bound to UIA element `#N` (or `need_vision` if the target is not listed in UI), plus a short `say "..."` explanation and `done "ok"`.
+
+Annotation Commands (UIA-exact bounding boxes):
+think: what target on screen to highlight
+highlight #N "short label"   (draws a crisp highlight box around element #N with a label!)
+circle #N "short label"      (draws a glowing circle around element #N!)
+arrow #N "short label"       (draws an arrow pointing directly at element #N!)
+show_note #N "helpful tip"   (pins a dismissible floating note card next to element #N!)
+clear_annotations            (clears all on-screen annotations and note cards)
+need_vision                  (escalate to screenshot if the target isn't in the UI list)
+say "brief explanation"
+done "ok"
+
+Rules:
+- NEVER emit click, press, type, or open in Teach mode.
+- Prefer `highlight #N "label"` or `arrow #N "label"` + `show_note #N "tip"` for exact UIA alignment!"""
+
+_GUIDE_SYSTEM_PROMPT = """You are FreeDive in TEACH / ANNOTATE mode on a 0-1000 screenshot grid (0,0 top-left, 1000,1000 bottom-right). NEVER click, type, or press anything.
+Emit 1-2 annotation commands + a short `say "..."` + `done "ok"`:
 point X Y "label"
-circle X Y R
-arrow X1 Y1 X2 Y2
-highlight X Y W H
+circle X Y R "label"
+arrow X1 Y1 X2 Y2 "label"
+highlight X Y W H "label"
+show_note X Y "helpful note"
+clear_annotations
 say "short explanation"
 done "ok"
 Never emit click, type, or press."""
@@ -469,6 +545,23 @@ def _parse_meta_directive(raw: str) -> tuple[str, Any] | None:
         return ("step_done", None)
     if low in ("close_all_tabs", "close all tabs"):
         return ("close_all_tabs", "chrome")
+    if low in ("clear_annotations", "clear annotations", "clear_ink", "clear ink"):
+        return ("clear_annotations", None)
+    # UIA-bound Skydive teaching annotations: `highlight #N "label"`, `circle #N "label"`, `arrow #N "label"`, `show_note #N "text"`
+    m_ui_ann = re.match(r"^(highlight|circle|arrow|show_note)\s+#(\d+)(?:\s+(.+))?$", line, re.I)
+    if m_ui_ann:
+        ann_verb = m_ui_ann.group(1).lower()
+        el_id = int(m_ui_ann.group(2))
+        qa = _extract_quoted_args(m_ui_ann.group(3) or "")
+        lbl = qa[0].strip() if qa else (m_ui_ann.group(3) or "").strip().strip("\"'")
+        return (f"ui_{ann_verb}", (el_id, lbl[:220]))
+    # Coordinate-based `show_note X Y "text"` (0-1000 grid)
+    m_xy_note = re.match(r"^show_note\s+(\d+)[,\s]+(\d+)\s+(.+)$", line, re.I)
+    if m_xy_note:
+        qa = _extract_quoted_args(m_xy_note.group(3))
+        txt = qa[0].strip() if qa else m_xy_note.group(3).strip().strip("\"'")
+        if txt:
+            return ("xy_show_note", (int(m_xy_note.group(1)), int(m_xy_note.group(2)), txt[:220]))
     m_note = re.match(r'^note\s+(.+)$', line, re.I)
     if m_note:
         qa = _extract_quoted_args(m_note.group(1))
@@ -828,6 +921,8 @@ class FastOllamaPlanner:
         cur_target_hwnd: int,
         on_step: Callable[[str, str, float], None] | None,
         on_thought: Callable[[str], None] | None = None,
+        on_confirm_high_stakes: Callable[[str, str], Any] | None = None,
+        high_stakes_guard: bool = True,
     ) -> dict[str, Any]:
         user_msg: dict[str, Any] = {"role": "user", "content": user_prompt}
         if b64_img is not None:
@@ -1289,6 +1384,57 @@ class FastOllamaPlanner:
                     elif on_step:
                         on_step(f"Calendar error: {path_or_err[:36]}", "error", time.perf_counter() - t_c)
                     return True
+                if kind == "clear_annotations":
+                    executor.on_draw("clear", {})
+                    turn_cmds.append("clear_annotations")
+                    if on_step:
+                        on_step("Cleared screen annotations", "done", 0.0)
+                    return False
+                if kind in ("ui_highlight", "ui_circle", "ui_arrow", "ui_show_note"):
+                    el_id, lbl = val
+                    uia_map = getattr(executor, "uia_elements", {}) or {}
+                    info = uia_map.get(el_id)
+                    if info is not None:
+                        cx, cy = info.center
+                        disp_lbl = lbl or info.name[:32]
+                        executor.on_fly(cx, cy, disp_lbl[:28])
+                        if kind == "ui_highlight":
+                            executor.on_draw(
+                                "highlight",
+                                {
+                                    "x": float(info.screen_x),
+                                    "y": float(info.screen_y),
+                                    "w": float(info.screen_w),
+                                    "h": float(info.screen_h),
+                                    "label": disp_lbl,
+                                },
+                            )
+                        elif kind == "ui_circle":
+                            rad = max(22.0, min(90.0, max(info.screen_w, info.screen_h) * 0.55))
+                            executor.on_draw("circle", {"x": cx, "y": cy, "r": rad, "label": disp_lbl})
+                        elif kind == "ui_arrow":
+                            executor.on_draw(
+                                "arrow",
+                                {"x1": cx - 110.0, "y1": max(20.0, cy - 85.0), "x2": cx, "y2": cy, "label": disp_lbl},
+                            )
+                        elif kind == "ui_show_note":
+                            executor.on_draw("note", {"x": cx, "y": cy, "text": disp_lbl})
+                        acted = True
+                        turn_cmds.append(f'{kind[3:]} #{el_id} "{disp_lbl[:24]}"')
+                        history.append(f'Turn {turn}: {kind[3:]} #{el_id} "{disp_lbl[:24]}" (ok)')
+                        if on_step:
+                            on_step(f'Annotated "{disp_lbl[:32]}"', "done", 0.05)
+                    return False
+                if kind == "xy_show_note":
+                    gx, gy, txt = val
+                    sx, sy = executor._map_xy(round(gx * frame.width / 1000), round(gy * frame.height / 1000), frame)
+                    executor.on_fly(sx, sy, "Note")
+                    executor.on_draw("note", {"x": sx, "y": sy, "text": txt})
+                    acted = True
+                    turn_cmds.append(f'show_note "{txt[:24]}"')
+                    if on_step:
+                        on_step(f'Pinned note: "{txt[:30]}"', "done", 0.05)
+                    return False
                 if kind == "wait":
                     ms = int(val)
                     await asyncio.sleep(ms / 1000.0 if live else min(0.12, ms / 1000.0))
@@ -1360,6 +1506,21 @@ class FastOllamaPlanner:
                 )
                 if not (is_submit_enter or is_type_after_focus or is_safe_key_chain):
                     return True
+
+            # High-Stakes Action Safeguard (pause & confirm before sending, buying, submitting, or permanent delete!)
+            if high_stakes_guard and live and on_confirm_high_stakes is not None:
+                uia_map = getattr(executor, "uia_elements", {}) or {}
+                el_info_hs = uia_map.get(cmd.args.get("el")) if cmd.verb == "el_press" else None
+                el_nm_hs = getattr(el_info_hs, "name", "") if el_info_hs is not None else ""
+                risk_reason = detect_high_stakes_action(cmd, el_nm_hs, _hwnd_title(cur_target_hwnd))
+                if risk_reason:
+                    approved = await on_confirm_high_stakes(
+                        f'{cmd.verb}: "{el_nm_hs or cmd.raw}"',
+                        risk_reason,
+                    )
+                    if not approved:
+                        blocked_reason = f"Cancelled high-stakes action ({risk_reason})"
+                        return True
 
             v = await gate.check(cmd, frame)
             v = await gate.finalize(cmd, v)
@@ -1496,8 +1657,11 @@ class FastOllamaPlanner:
         on_state: Callable[[str, str], None] | None = None,
         on_step: Callable[[str, str, float], None] | None = None,
         on_thought: Callable[[str], None] | None = None,
+        pull_steering: Callable[[], list[str]] | None = None,
+        on_confirm_high_stakes: Callable[[str, str], Any] | None = None,
+        high_stakes_guard: bool = True,
     ) -> tuple[str, str]:
-        """Run an adaptive human-aware loop: 1-step fast lane for simple tasks, Plan-and-Execute for complex ones."""
+        """Run an adaptive human-aware loop: 1-step fast lane, Teach/Annotate mode, or steerable Plan-and-Execute."""
         client = await self._http()
         complex_mode = (not guide) and is_complex_task(task_text)
         turn_limit = max_turns if max_turns is not None else (12 if complex_mode else 6)
@@ -1507,11 +1671,12 @@ class FastOllamaPlanner:
         if _is_own_window(target_hwnd):
             target_hwnd = 0
 
-        _trace(f"=== START model={model} lang=en complex={complex_mode} live={live} task={task_text!r} ===")
+        _trace(f"=== START model={model} lang=en guide={guide} complex={complex_mode} live={live} task={task_text!r} ===")
 
         history: list[str] = []
         notes: list[str] = []
         plan: list[str] = []
+        steering_updates: list[str] = []
         seen_task_keys: set[str] = set()
         last_turn_keys: set[str] = set()
         last_summary = ""
@@ -1536,8 +1701,8 @@ class FastOllamaPlanner:
         else:
             init_table, init_win_title, init_win_hwnd, init_ctx = init_el, "", 0, None
 
-        # --- Fast Text-Only Decomposition (~0.4s) with Live Screen Context ---
-        if complex_mode:
+        # --- Chunked/Streamed Intent Dispatch: skip blocking decomposer on short unambiguous tasks (<=14 words) ---
+        if complex_mode and len(task_text.split()) > 14:
             if on_state:
                 on_state("thinking", "Planning steps…")
             scr_sum = init_ctx.format_compact() if init_ctx is not None else (f"Window: {init_win_title}" if init_win_title else "")
@@ -1558,6 +1723,21 @@ class FastOllamaPlanner:
         for turn in range(1, turn_limit + 1):
             if killswitch.stopped:
                 return "stopped", "Stopped"
+
+            # Pull any mid-task user steering updates ("No, the other file") without restarting!
+            if pull_steering is not None:
+                fresh_steers = pull_steering()
+                if fresh_steers:
+                    for st_msg in fresh_steers:
+                        steering_updates.append(st_msg)
+                        _trace(f"steer={st_msg!r}")
+                    # Reset stuck/duplicate streaks so the agent immediately adapts to the new steering!
+                    stuck_count = 0
+                    dup_block_streak = 0
+                    stuck_hint = ""
+                    last_turn_keys.clear()
+                    if on_state:
+                        on_state("working", f'Adjusting: "{fresh_steers[-1][:24]}"')
 
             if plan and on_state:
                 on_state("working", f"Step {min(turn, len(plan))}/{len(plan)}…")
@@ -1596,7 +1776,11 @@ class FastOllamaPlanner:
                         table, win_title, win_hwnd = el_res
 
             # --- Visual Change Verification (in live mode) ---
-            use_vision_this_turn = guide or (turn == 1 and bool(_RETRY_COMPLAINT_RE.search(task_text)))
+            # In Teach/Guide mode, try Stage 1 UIA-bound annotations FIRST when UI elements exist (~0.8s, DPI-exact!)
+            use_vision_this_turn = (
+                (guide and (table is None or len(table) == 0))
+                or (turn == 1 and bool(_RETRY_COMPLAINT_RE.search(task_text)))
+            )
             non_visual_last = bool(last_turn_keys) and all(
                 k.startswith(("focus:", "press:ctrl+a", "press:ctrl+c")) for k in last_turn_keys
             )
@@ -1634,13 +1818,18 @@ class FastOllamaPlanner:
                 if recent_activity:
                     parts.append("Recent screen activity: " + " -> ".join(recent_activity[-4:]))
                 parts.append(f"Task: {task_text}")
+                if steering_updates:
+                    parts.append(
+                        "LIVE USER STEERING UPDATE (adjust your remaining steps immediately — do NOT restart from scratch!):\n- "
+                        + "\n- ".join(steering_updates[-4:])
+                    )
                 if plan:
                     parts.append("Plan: " + " -> ".join(f"{i + 1}. {s}" for i, s in enumerate(plan)))
                 if history:
                     parts.append("Already completed (DO NOT REPEAT):\n- " + "\n- ".join(history[-8:]))
                 if notes:
                     parts.append("Memory: " + " | ".join(notes[-5:]))
-                if table is not None and len(table) > 0 and not guide:
+                if table is not None and len(table) > 0:
                     parts.append("UI:\n" + _compact_ui_lines(table, limit=ui_limit))
                 elif not guide:
                     parts.append("UI: (none — use open/focus/youtube_play/shortcuts/say or emit need_vision)")
@@ -1658,12 +1847,12 @@ class FastOllamaPlanner:
 
             outcome: dict[str, Any] | None = None
 
-            # --- STAGE 1: Ultra-Fast Text-Only UIA Pass (~0.4-1.2s, ZERO vision encoding — even if UI table is empty!) ---
+            # --- STAGE 1: Ultra-Fast Text-Only UIA Pass (~0.4-1.2s, ZERO vision encoding — UIA-bound Teach OR Do!) ---
             if not use_vision_this_turn:
                 outcome = await self._stream_turn(
                     client=client,
                     model=model,
-                    sys_prompt=UIA_SYSTEM_PROMPT,
+                    sys_prompt=_TEACH_UIA_PROMPT if guide else UIA_SYSTEM_PROMPT,
                     user_prompt=_build_ctx(ui_limit=48),
                     b64_img=None,
                     stage="uia_text",
@@ -1682,6 +1871,8 @@ class FastOllamaPlanner:
                     cur_target_hwnd=target_hwnd,
                     on_step=on_step,
                     on_thought=on_thought,
+                    on_confirm_high_stakes=on_confirm_high_stakes,
+                    high_stakes_guard=high_stakes_guard,
                 )
                 if outcome.get("stopped"):
                     return "stopped", "Stopped"
@@ -1719,6 +1910,8 @@ class FastOllamaPlanner:
                     cur_target_hwnd=target_hwnd,
                     on_step=on_step,
                     on_thought=on_thought,
+                    on_confirm_high_stakes=on_confirm_high_stakes,
+                    high_stakes_guard=high_stakes_guard,
                 )
                 if outcome.get("stopped"):
                     return "stopped", "Stopped"
@@ -1779,7 +1972,28 @@ class FastOllamaPlanner:
                 stuck_hint = ""
                 last_turn_keys = set(outcome.get("turn_keys") or set())
 
-            await asyncio.sleep(0.35 if live else 0.08)
+            # Lightweight live perceptual screen-diff polling (0.4ms diff every 70ms up to 350ms):
+            # advances IMMEDIATELY as soon as the click changes the screen (zero blind waiting!).
+            if live:
+                poll_deadline = time.monotonic() + 0.35
+                while time.monotonic() < poll_deadline:
+                    if killswitch.stopped:
+                        break
+                    if pull_steering is not None:
+                        # If steering arrived, stop waiting and let next turn pick it up immediately
+                        await asyncio.sleep(0.05)
+                    else:
+                        await asyncio.sleep(0.07)
+                    try:
+                        _, _, _, probe_sig = await asyncio.to_thread(
+                            self._grabber.grab_with_sig, 160, 40, target_hwnd
+                        )
+                        if _sig_diff(cur_sig, probe_sig) >= 1.2:
+                            break
+                    except Exception:
+                        break
+            else:
+                await asyncio.sleep(0.05)
 
         _trace(f"=== END turn_limit summary={last_summary!r} ===")
         return "done", last_summary or "Completed"
