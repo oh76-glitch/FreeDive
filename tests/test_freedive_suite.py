@@ -350,8 +350,8 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
         fut = asyncio.run_coroutine_threadsafe(self.engine._run_task_serialized(text), self.engine._loop)
         fut.result(timeout=8.0)
 
-    def test_version_is_1_0_2(self) -> None:
-        self.assertEqual(freedive.__version__, "1.0.2")
+    def test_version_is_1_0_3(self) -> None:
+        self.assertEqual(freedive.__version__, "1.0.3")
 
     def test_v101_log_bug_regressions(self) -> None:
         # 1. _send_hotkey uses backend.post(OSEvent(...)), NEVER backend.press()!
@@ -374,6 +374,46 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
         assert c35 is not None
         self.assertEqual(c35.verb, "el_press")
         self.assertEqual(c35.args.get("el"), 35)
+
+        # 2b. Trailing commentary after `click #30 link "Human Benchmark" to navigate...` strips cleanly!
+        t_hb = ElementTable(
+            table="hb",
+            frame_seq=1,
+            width=448,
+            height=252,
+            elements={30: {"role": "link", "title": "Human Benchmark", "x": 120, "y": 90, "w": 120, "h": 20}},
+        )
+        c30 = fp._normalize_line('click #30 link "Human Benchmark" to navigate directly to the site', 448, 252, t_hb)
+        self.assertIsNotNone(c30)
+        assert c30 is not None
+        self.assertEqual(c30.verb, "el_press")
+        self.assertEqual(c30.args.get("el"), 30)
+
+        # 2c. Reflex Aim Trainer target centroid detection on synthetic Human Benchmark frame
+        import numpy as np
+        from freedive import reflex_runner
+
+        frame = np.zeros((720, 1280, 4), dtype=np.uint8)
+        frame[:, :, :3] = (240, 240, 240)  # browser chrome/page background
+        # Blue playfield (#2B87D1 -> BGR 209, 135, 43) at y=100..580, x=0..1280
+        frame[100:580, :, 0] = 209
+        frame[100:580, :, 1] = 135
+        frame[100:580, :, 2] = 43
+        # Simulate thin header text ("Remaining 30") near top of arena
+        frame[125:140, 560:720, :3] = (255, 255, 255)
+        # Draw a 90px circular white bullseye target centered at (820, 390)
+        yy, xx = np.ogrid[:720, :1280]
+        dist = np.sqrt((xx - 820) ** 2 + (yy - 390) ** 2)
+        bullseye = (dist <= 45) & ((dist >= 34) | ((dist <= 24) & (dist >= 14)) | (dist <= 7))
+        frame[bullseye, :3] = (248, 248, 248)
+        pf = reflex_runner.detect_blue_playfield(frame)
+        self.assertIsNotNone(pf)
+        assert pf is not None
+        pt = reflex_runner.find_aim_target_in_frame(frame, pf)
+        self.assertIsNotNone(pt)
+        assert pt is not None
+        self.assertLessEqual(abs(pt[0] - 820), 4, f"Target X off: {pt}")
+        self.assertLessEqual(abs(pt[1] - 390), 4, f"Target Y off: {pt}")
 
         # 3. Incomplete fragment "Can you?" is ignored in 0ms
         self.assertEqual(eng_mod.FreeDiveEngine.classify_intent("Can you?")[0], "ignore")

@@ -691,8 +691,9 @@ def _normalize_line(
     if line.lower() in nav_map:
         line = nav_map[line.lower()]
 
-    # 1. Strip trailing quoted label after `press #25 "Home"` or `click #8 "Address bar"`
-    m_el_lbl = re.match(r"^(press|click|focus)\s+(#\d+)\s+[\"'].*[\"']$", line, re.I)
+    # 1. Strip ANY trailing label or commentary after `press #25 "Home"` or `click #30 link "Human Benchmark" to navigate...`
+    # (Real inline chained commands like `press #5 "..." press return` were already split by `_split_inline_commands`!)
+    m_el_lbl = re.match(r"^(press|click|focus)\s+(#\d+)\s+\S.*$", line, re.I)
     if m_el_lbl:
         line = f"{m_el_lbl.group(1).lower()} {m_el_lbl.group(2)}"
 

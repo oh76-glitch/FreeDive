@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freedive"
-version = "1.0.2"
+version = "1.0.3"
 description = "Ultra-fast local English voice & vision desktop co-pilot for Windows with its own emerald-green cursor, Google Gemini bridge, and 3-tier hybrid UIA + Ollama vision planner."
 readme = "README.md"
 requires-python = ">=3.11"

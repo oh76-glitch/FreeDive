@@ -25,8 +25,14 @@ def _send_backend() -> WindowsBackend:
     return _SEND_BACKEND
 
 
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+
+
 def atomic_click_and_restore(sx: float, sy: float, button: str = "left", double: bool = False) -> tuple[bool, str]:
-    """Click (sx, sy) reliably across monitors/DPI in Chromium/Electron/Win32 and snap the user's cursor right back (~30ms)."""
+    """Click (sx, sy) reliably across monitors/DPI (firing real hardware mousedown+mouseup for React/Canvas/Chrome) and snap cursor back (~25ms)."""
     try:
         from .win_helpers import mark_agent_input
 
@@ -36,20 +42,21 @@ def atomic_click_and_restore(sx: float, sy: float, button: str = "left", double:
         # SetCursorPos twice so cross-monitor mixed-DPI coordinates settle accurately
         user32.SetCursorPos(tx, ty)
         user32.SetCursorPos(tx, ty)
-        time.sleep(0.015)
-        b = _send_backend()
+        time.sleep(0.012)
+        down_flag = MOUSEEVENTF_RIGHTDOWN if button == "right" else MOUSEEVENTF_LEFTDOWN
+        up_flag = MOUSEEVENTF_RIGHTUP if button == "right" else MOUSEEVENTF_LEFTUP
         clicks = 2 if double else 1
         for i in range(clicks):
             if i:
-                time.sleep(0.03)
-            b.post(OSEvent("mouse_down", float(tx), float(ty), button=button))
-            time.sleep(0.015)
-            b.post(OSEvent("mouse_up", float(tx), float(ty), button=button))
-        time.sleep(0.02)
+                time.sleep(0.025)
+            user32.mouse_event(down_flag, 0, 0, 0, 0)
+            time.sleep(0.012)
+            user32.mouse_event(up_flag, 0, 0, 0, 0)
+        time.sleep(0.015)
         ox, oy = int(round(float(orig_x))), int(round(float(orig_y)))
         user32.SetCursorPos(ox, oy)
         user32.SetCursorPos(ox, oy)
-        mark_agent_input(0.12)
+        mark_agent_input(0.10)
         return True, "atomic_click"
     except Exception as exc:
         return False, str(exc)
@@ -157,21 +164,7 @@ def _post_click_hwnd(hwnd: int, sx: int, sy: int, button: str = "left", double: 
 
 
 def bg_click_point(sx: float, sy: float, button: str = "left", double: bool = False) -> tuple[bool, str]:
-    """Click a screen coordinate via UIA Invoke first, then atomic click-and-restore so Chromium web pages always react."""
-    ix, iy = int(round(sx)), int(round(sy))
-    with auto.UIAutomationInitializerInThread():
-        # 1. For left single clicks, try native UIA Invoke/Select/Toggle first (zero physical mouse touch!)
-        if button == "left" and not double:
-            try:
-                ctrl = auto.ControlFromPoint(ix, iy)
-                if ctrl is not None and not _is_password(ctrl):
-                    ok, how = _invoke_control(ctrl)
-                    if ok:
-                        return True, f"uia:{how}"
-            except Exception:
-                pass
-    # 2. Chromium web content (YouTube videos, thumbnails, web buttons) ignores background PostMessage clicks;
-    # atomic click-and-restore registers the real click in ~25ms and immediately snaps your mouse back!
+    """Click a screen coordinate reliably via atomic hardware mousedown+mouseup (so React/Canvas/Chrome/Games ALWAYS register!) and snap mouse back."""
     return atomic_click_and_restore(sx, sy, button=button, double=double)
 
 
@@ -753,16 +746,15 @@ def act_on_element(info: UIElementInfo, verb: str, text: str = "", press_enter: 
                 return bg_click_point(cx, cy)
 
         if verb == "el_press":
-            # For dropdowns, radio buttons, checkboxes, menu items, and web links (especially Chrome/YouTube DOM),
-            # atomic click-and-restore (~30ms) is far more reliable than UIA Invoke which Chromium often ignores!
-            if info.role in ("combobox", "radio", "checkbox", "menuitem", "link"):
-                cx, cy = info.center
+            # Atomic hardware mousedown+mouseup (~25ms) registers cleanly in Chromium/React/Canvas/Electron/Win32
+            # (unlike UIA InvokePattern, which React onMouseDown handlers ignore!) while keeping user's mouse in place.
+            cx, cy = info.center
+            if info.role in ("combobox", "radio", "checkbox", "menuitem", "link", "document", "button"):
                 return atomic_click_and_restore(cx, cy, button="left", double=False)
             ok, how = _invoke_control(ctrl)
             if ok:
                 return True, how
-            cx, cy = info.center
-            return bg_click_point(cx, cy)
+            return atomic_click_and_restore(cx, cy, button="left", double=False)
 
         if verb == "el_type":
             try:

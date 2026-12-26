@@ -999,6 +999,8 @@ class FreeDiveEngine:
             (r"\bgogill\b", "Google"),
             (r"\bgoogle\s+(?:crone|crown|cran|crop|crump|crum|crome|chrom)\b", "Google Chrome"),
             (r"\b(?:tidal|tailor)\s+swift\b", "Taylor Swift"),
+            (r"\b(?:the|this)\s+example\b", "the exam"),
+            (r"\baim\s+training\b", "aim trainer"),
             (r"\banti[\s\-]+gravity\b", "Antigravity"),
             (r"\byou\s+tube\b", "YouTube"),
             (r"\bnote\s+pad\b", "Notepad"),
@@ -1236,7 +1238,64 @@ class FreeDiveEngine:
                 self._busy = False
                 return
 
-        # 0. FAST EXACT UIA & INSTANT APP/SITE/MEDIA/WINDOW LAUNCH PATH (0.05–0.8s)
+        # 0. FAST EXACT UIA & INSTANT APP/SITE/MEDIA/WINDOW/BENCHMARK LAUNCH PATH (0.05–0.8s)
+        # 000. Real-time Visual Reflex Runner for Human Benchmark (Reaction Time & Aim Trainer!)
+        if not guide and live:
+            from .fast_planner import _hwnd_title as _get_win_title
+
+            active_title = (_get_win_title(target_hwnd) if target_hwnd else "").lower()
+            is_hb_win = "human benchmark" in active_title
+            wants_aim = bool(_re.search(r"\b(?:aim\s+train|hit\s+\d+\s+targets?|middle\s+cursor|targets?)\b", norm_task, _re.I))
+            wants_react = bool(_re.search(r"\breaction\s+time\b", norm_task, _re.I))
+            wants_exam = bool(
+                _re.search(
+                    r"\b(?:do\s+(?:this|the)\s+exam|start\s+(?:the\s+)?exam|do\s+it\b|all\s+the\s+way\s+through|do\s+every\s+step|start\s+over)\b",
+                    norm_task,
+                    _re.I,
+                )
+            )
+            if (is_hb_win and (wants_aim or wants_react or wants_exam)) or wants_aim or wants_react:
+                from .reflex_runner import auto_run_human_benchmark
+                from .uia_bridge import find_target_window
+
+                hb_hwnd = target_hwnd
+                if not is_hb_win:
+                    with __import__("uiautomation").UIAutomationInitializerInThread():
+                        w_hb = find_target_window(hint="Human Benchmark", strict=True)
+                        if w_hb is not None:
+                            hb_hwnd = int(w_hb.NativeWindowHandle or 0)
+                            active_title = (w_hb.Name or "").lower()
+                            is_hb_win = True
+                if is_hb_win and hb_hwnd:
+                    from .uia_bridge import _bring_to_foreground
+
+                    _bring_to_foreground(hb_hwnd)
+                    killswitch = KillSwitch()
+                    self._current_kill = killswitch
+                    hb_hint = "aim" if wants_aim else ("reaction" if wants_react else active_title)
+                    self.on_state("working", "Running Human Benchmark…")
+                    try:
+                        ok_hb, msg_hb = await asyncio.to_thread(
+                            auto_run_human_benchmark,
+                            hb_hwnd,
+                            hint=hb_hint,
+                            killswitch=killswitch,
+                            on_fly=self.on_fly,
+                            on_step=self.on_step,
+                        )
+                    finally:
+                        self._current_kill = None
+                    if ok_hb:
+                        self._record_recent(norm_task, msg_hb)
+                        self.on_say(msg_hb)
+                        self.on_state("done", "Done")
+                        self.on_task_done("done", msg_hb)
+                    else:
+                        self.on_state("paused", msg_hb[:30])
+                        self.on_task_done("stopped" if "stopped" in msg_hb.lower() else "done", msg_hb)
+                    self._busy = False
+                    return
+
         # 00a. System Audio Volume & Mute fast-lane (0.05s — real VK_VOLUME_UP/DOWN/MUTE, NEVER PowerShell Get-Volume!)
         if not guide:
             m_vol_up = _re.match(
