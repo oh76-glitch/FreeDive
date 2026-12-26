@@ -945,7 +945,7 @@ class FastOllamaPlanner:
             "keep_alive": "60m",
             "options": {
                 "temperature": 0.0 if b64_img is None else 0.1,
-                "num_predict": 260 if b64_img is None else 160,
+                "num_predict": 240 if b64_img is None else 120,
                 "num_ctx": 3072,
             },
             "messages": [
@@ -1676,7 +1676,7 @@ class FastOllamaPlanner:
         client = await self._http()
         complex_mode = (not guide) and is_complex_task(task_text)
         turn_limit = max_turns if max_turns is not None else (12 if complex_mode else 6)
-        vision_edge = min(max_edge, 448)
+        vision_edge = min(max_edge, 384)
         live = bool(getattr(executor, "live", True))
 
         if _is_own_window(target_hwnd):
@@ -1692,6 +1692,7 @@ class FastOllamaPlanner:
         last_turn_keys: set[str] = set()
         last_summary = ""
         prev_sig: bytes | None = None
+        prev_ui_fp: tuple | None = None
         prev_win_title = ""
         stuck_count = 0
         dup_block_streak = 0
@@ -1786,7 +1787,20 @@ class FastOllamaPlanner:
                     elif isinstance(el_res, tuple) and len(el_res) == 3:
                         table, win_title, win_hwnd = el_res
 
-            # --- Visual Change Verification (in live mode) ---
+            # Compute lightweight UIA state fingerprint so uniform-color pages whose text/inputs changed
+            # (e.g. dialogs, forms, web apps) never falsely trigger stuck_count + slow vision escalation!
+            cur_ui_fp = (
+                getattr(screen_ctx, "url", "") if screen_ctx is not None else "",
+                tuple((getattr(screen_ctx, "visible_text", None) or [])[:8]) if screen_ctx is not None else (),
+                tuple(
+                    (str(el.get("role") or ""), str(el.get("title") or "")[:36])
+                    for el in list(table.elements.values())[:20]
+                )
+                if table is not None
+                else (),
+            )
+
+            # --- Visual + UIA Change Verification (in live mode) ---
             # In Teach/Guide mode, try Stage 1 UIA-bound annotations FIRST when UI elements exist (~0.8s, DPI-exact!)
             use_vision_this_turn = (
                 (guide and (table is None or len(table) == 0))
@@ -1798,7 +1812,8 @@ class FastOllamaPlanner:
             if turn > 1 and prev_sig is not None and live and last_turn_keys and not non_visual_last:
                 diff = _sig_diff(prev_sig, cur_sig)
                 same_window = (win_title == prev_win_title)
-                if diff < 1.2 and same_window:
+                same_uia = (prev_ui_fp is not None and cur_ui_fp == prev_ui_fp)
+                if diff < 1.2 and same_window and same_uia:
                     stuck_count += 1
                     if stuck_count == 1:
                         use_vision_this_turn = True
@@ -1903,7 +1918,7 @@ class FastOllamaPlanner:
                     client=client,
                     model=model,
                     sys_prompt=sys_prompt,
-                    user_prompt=_build_ctx(ui_limit=24, include_turn=True, vision_mode=True),
+                    user_prompt=_build_ctx(ui_limit=18, include_turn=True, vision_mode=True),
                     b64_img=b64_img,
                     stage="vision",
                     turn=turn,
@@ -1948,6 +1963,7 @@ class FastOllamaPlanner:
             turn_cmds = outcome.get("turn_cmds") or []
             dup_blocked = outcome.get("duplicate_blocked") or []
             prev_sig = cur_sig
+            prev_ui_fp = cur_ui_fp
             prev_win_title = win_title
 
             if outcome.get("saw_done") or guide or outcome.get("saw_say_only"):

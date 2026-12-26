@@ -1001,6 +1001,8 @@ class FreeDiveEngine:
             (r"\b(?:tidal|tailor)\s+swift\b", "Taylor Swift"),
             (r"\b(?:the|this)\s+example\b", "the exam"),
             (r"\baim\s+training\b", "aim trainer"),
+            (r"\bshrimp\s+test\b", "chimp test"),
+            (r"\bsequence\s+of\s+memory\b", "sequence memory"),
             (r"\banti[\s\-]+gravity\b", "Antigravity"),
             (r"\byou\s+tube\b", "YouTube"),
             (r"\bnote\s+pad\b", "Notepad"),
@@ -1239,24 +1241,35 @@ class FreeDiveEngine:
                 return
 
         # 0. FAST EXACT UIA & INSTANT APP/SITE/MEDIA/WINDOW/BENCHMARK LAUNCH PATH (0.05–0.8s)
-        # 000. Real-time Visual Reflex Runner for Human Benchmark (Reaction Time & Aim Trainer!)
+        # 000. Screen-Aware Real-Time Reflex Engine for ALL 8 Human Benchmark Exams
+        # (Reaction Time, Aim Trainer, Number/Verbal/Sequence/Visual Memory, Chimp Test, Typing Test)
+        # Always inspects live Chrome URL + UIA text first — NEVER guesses the wrong exam or hijacks other pages!
         if not guide and live:
             from .fast_planner import _hwnd_title as _get_win_title
 
             active_title = (_get_win_title(target_hwnd) if target_hwnd else "").lower()
             is_hb_win = "human benchmark" in active_title
-            wants_aim = bool(_re.search(r"\b(?:aim\s+train|hit\s+\d+\s+targets?|middle\s+cursor|targets?)\b", norm_task, _re.I))
-            wants_react = bool(_re.search(r"\breaction\s+time\b", norm_task, _re.I))
-            wants_exam = bool(
+            wants_specific_hb = bool(
                 _re.search(
-                    r"\b(?:do\s+(?:this|the)\s+exam|start\s+(?:the\s+)?exam|do\s+it\b|all\s+the\s+way\s+through|do\s+every\s+step|start\s+over)\b",
+                    r"\b(?:aim\s+train|hit\s+\d+\s+targets?|middle\s+cursor|reaction\s+time|"
+                    r"number\s+memory|verbal\s+memory|sequence\s+memory|visual\s+memory|"
+                    r"memory\s+(?:exam|test)|chimp\s+test|chimpanzee|typing\s+(?:exam|test))\b",
                     norm_task,
                     _re.I,
                 )
             )
-            if (is_hb_win and (wants_aim or wants_react or wants_exam)) or wants_aim or wants_react:
-                from .reflex_runner import auto_run_human_benchmark
-                from .uia_bridge import find_target_window
+            wants_generic_exam = bool(
+                _re.search(
+                    r"\b(?:do\s+(?:this|the|that)\b|start\s+(?:the\s+|this\s+)?(?:exam|test)\b|"
+                    r"do\s+it\b|all\s+the\s+way\s+through|do\s+every\s+step|start\s+over|"
+                    r"try\s+again|play\s+this|complete\s+(?:this|the)\b|\bexam\b|\btargets?\b)\b",
+                    norm_task,
+                    _re.I,
+                )
+            )
+            if (is_hb_win and (wants_specific_hb or wants_generic_exam)) or wants_specific_hb:
+                from .reflex_runner import EXAM_LABELS, auto_run_human_benchmark, identify_human_benchmark_exam
+                from .uia_bridge import _bring_to_foreground, find_target_window
 
                 hb_hwnd = target_hwnd
                 if not is_hb_win:
@@ -1267,34 +1280,38 @@ class FreeDiveEngine:
                             active_title = (w_hb.Name or "").lower()
                             is_hb_win = True
                 if is_hb_win and hb_hwnd:
-                    from .uia_bridge import _bring_to_foreground
-
                     _bring_to_foreground(hb_hwnd)
-                    killswitch = KillSwitch()
-                    self._current_kill = killswitch
-                    hb_hint = "aim" if wants_aim else ("reaction" if wants_react else active_title)
-                    self.on_state("working", "Running Human Benchmark…")
-                    try:
-                        ok_hb, msg_hb = await asyncio.to_thread(
-                            auto_run_human_benchmark,
-                            hb_hwnd,
-                            hint=hb_hint,
-                            killswitch=killswitch,
-                            on_fly=self.on_fly,
-                            on_step=self.on_step,
-                        )
-                    finally:
-                        self._current_kill = None
-                    if ok_hb:
-                        self._record_recent(norm_task, msg_hb)
-                        self.on_say(msg_hb)
-                        self.on_state("done", "Done")
-                        self.on_task_done("done", msg_hb)
-                    else:
-                        self.on_state("paused", msg_hb[:30])
-                        self.on_task_done("stopped" if "stopped" in msg_hb.lower() else "done", msg_hb)
-                    self._busy = False
-                    return
+                    exam_id = await asyncio.to_thread(identify_human_benchmark_exam, hb_hwnd, norm_task)
+                    if exam_id != "unknown":
+                        exam_lbl = EXAM_LABELS.get(exam_id, exam_id)
+                        self.on_log(f"Fast-lane [human_benchmark]: recognized {exam_lbl} ({exam_id})")
+                        killswitch = KillSwitch()
+                        self._current_kill = killswitch
+                        self.on_state("working", f"Running {exam_lbl}…")
+                        try:
+                            ok_hb, msg_hb, _ex = await asyncio.to_thread(
+                                auto_run_human_benchmark,
+                                hb_hwnd,
+                                hint=norm_task,
+                                exam_override=exam_id,
+                                killswitch=killswitch,
+                                on_fly=self.on_fly,
+                                on_step=self.on_step,
+                            )
+                        finally:
+                            self._current_kill = None
+                        self.on_log(f"Fast-lane [human_benchmark:{exam_id}]: ok={ok_hb} msg={msg_hb}")
+                        if ok_hb:
+                            self._record_recent(norm_task, msg_hb)
+                            self.on_say(msg_hb)
+                            self.on_state("done", "Done")
+                            self.on_task_done("done", msg_hb)
+                        else:
+                            self.on_state("paused", msg_hb[:30])
+                            self.on_task_done("stopped" if "stopped" in msg_hb.lower() else "done", msg_hb)
+                        self._busy = False
+                        return
+                    self.on_log("Fast-lane [human_benchmark]: not on a specific test page — falling through to AI planner")
 
         # 00a. System Audio Volume & Mute fast-lane (0.05s — real VK_VOLUME_UP/DOWN/MUTE, NEVER PowerShell Get-Volume!)
         if not guide:

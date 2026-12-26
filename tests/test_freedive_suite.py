@@ -350,8 +350,114 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
         fut = asyncio.run_coroutine_threadsafe(self.engine._run_task_serialized(text), self.engine._loop)
         fut.result(timeout=8.0)
 
-    def test_version_is_1_0_3(self) -> None:
-        self.assertEqual(freedive.__version__, "1.0.3")
+    def test_version_is_1_0_4(self) -> None:
+        self.assertEqual(freedive.__version__, "1.0.4")
+
+    def test_v104_all_human_benchmark_classifiers_and_grids(self) -> None:
+        import numpy as np
+        from freedive import reflex_runner
+
+        # 1. URL-based classification across ALL 8 Human Benchmark tests
+        url_cases = [
+            ("https://humanbenchmark.com/tests/reactiontime", "reactiontime"),
+            ("https://humanbenchmark.com/tests/aim", "aim"),
+            ("https://humanbenchmark.com/tests/number-memory", "number-memory"),
+            ("https://humanbenchmark.com/tests/verbal-memory", "verbal-memory"),
+            ("https://humanbenchmark.com/tests/chimp", "chimp"),
+            ("https://humanbenchmark.com/tests/sequence", "sequence"),
+            ("https://humanbenchmark.com/tests/memory", "visual-memory"),
+            ("https://humanbenchmark.com/tests/typing", "typing"),
+            # Dashboard / homepage MUST return unknown (never hijack with Reaction Time!)
+            ("https://humanbenchmark.com/dashboard", "unknown"),
+            ("https://humanbenchmark.com/", "unknown"),
+            ("https://www.google.com/search?q=memory+exam", "unknown"),
+        ]
+        for url, expected in url_cases:
+            got = reflex_runner.classify_human_benchmark_page(url, [], [])
+            self.assertEqual(got, expected, f"URL={url!r} -> {got!r} != {expected!r}")
+
+        # 2. Heading / UIA-only classification when URL bar is unavailable
+        self.assertEqual(
+            reflex_runner.classify_human_benchmark_page("", ["Number Memory", "The average person can remember 7 numbers"], ["Start"]),
+            "number-memory",
+        )
+        self.assertEqual(
+            reflex_runner.classify_human_benchmark_page("", ["Verbal Memory Test"], ["SEEN", "NEW"]),
+            "verbal-memory",
+        )
+        self.assertEqual(
+            reflex_runner.classify_human_benchmark_page("", ["Sequence Memory Test", "Memorize the pattern"], ["Start"]),
+            "sequence",
+        )
+        self.assertEqual(
+            reflex_runner.classify_human_benchmark_page("", ["Visual Memory Test", "Memorize the squares"], ["Start"]),
+            "visual-memory",
+        )
+        self.assertEqual(
+            reflex_runner.classify_human_benchmark_page("", ["Are You Smarter Than a Chimpanzee?"], ["Start Test"]),
+            "chimp",
+        )
+        self.assertEqual(
+            reflex_runner.classify_human_benchmark_page("", ["Typing Test", "Start typing to begin."], []),
+            "typing",
+        )
+        self.assertEqual(
+            reflex_runner.classify_human_benchmark_page("", ["Aim Trainer", "Hit 30 targets as quickly as you can"], []),
+            "aim",
+        )
+        self.assertEqual(
+            reflex_runner.classify_human_benchmark_page("", ["Reaction Time Test", "When the red box turns green"], []),
+            "reactiontime",
+        )
+        # Unrelated page with generic text MUST NOT hijack!
+        self.assertEqual(
+            reflex_runner.classify_human_benchmark_page("", ["Welcome to YouTube"], ["Home", "Shorts"]),
+            "unknown",
+        )
+
+        # 3. Whisper slip normalization for new benchmark phrases
+        self.assertEqual(eng_mod.FreeDiveEngine.normalize_english_intent("Do the shrimp test"), "Do the chimp test")
+        self.assertEqual(
+            eng_mod.FreeDiveEngine.normalize_english_intent("Start sequence of memory"),
+            "Start sequence memory",
+        )
+
+        # 4. Synthetic 3x3 (Sequence Memory) and 4x4 (Visual Memory) tile grid detection + lit cell brightness
+        for n_grid, lit_cells in [(3, {(1, 2)}), (4, {(0, 1), (2, 3), (3, 0)})]:
+            frame = np.zeros((720, 1280, 4), dtype=np.uint8)
+            frame[:, :, :3] = (240, 240, 240)
+            # Blue playfield (#2B87D1 -> BGR 209, 135, 43)
+            frame[80:620, :, 0] = 209
+            frame[80:620, :, 1] = 135
+            frame[80:620, :, 2] = 43
+            tile_sz = 72
+            gap = 14
+            total = n_grid * tile_sz + (n_grid - 1) * gap
+            x0 = (1280 - total) // 2
+            y0 = 210
+            for r_i in range(n_grid):
+                for c_i in range(n_grid):
+                    ty0 = y0 + r_i * (tile_sz + gap)
+                    tx0 = x0 + c_i * (tile_sz + gap)
+                    if (r_i, c_i) in lit_cells:
+                        frame[ty0 : ty0 + tile_sz, tx0 : tx0 + tile_sz, :3] = (255, 255, 255)
+                    else:
+                        # Dark blue tile (#2573C1 -> BGR 193, 115, 37)
+                        frame[ty0 : ty0 + tile_sz, tx0 : tx0 + tile_sz, 0] = 193
+                        frame[ty0 : ty0 + tile_sz, tx0 : tx0 + tile_sz, 1] = 115
+                        frame[ty0 : ty0 + tile_sz, tx0 : tx0 + tile_sz, 2] = 37
+            pf = reflex_runner.detect_blue_playfield(frame)
+            self.assertIsNotNone(pf)
+            assert pf is not None
+            grid = reflex_runner.detect_tile_grid_in_frame(frame, pf)
+            self.assertIsNotNone(grid, f"Failed to detect {n_grid}x{n_grid} grid")
+            assert grid is not None
+            rb, cb = grid
+            self.assertEqual(len(rb), n_grid)
+            self.assertEqual(len(cb), n_grid)
+            bright = reflex_runner._sample_cell_brightness(frame, rb, cb)
+            detected_lit = {(int(r_i), int(c_i)) for r_i, c_i in np.argwhere(bright > 205.0)}
+            self.assertEqual(detected_lit, lit_cells)
 
     def test_v101_log_bug_regressions(self) -> None:
         # 1. _send_hotkey uses backend.post(OSEvent(...)), NEVER backend.press()!
