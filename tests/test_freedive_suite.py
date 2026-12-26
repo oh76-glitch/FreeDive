@@ -350,8 +350,8 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
         fut = asyncio.run_coroutine_threadsafe(self.engine._run_task_serialized(text), self.engine._loop)
         fut.result(timeout=8.0)
 
-    def test_version_is_1_0_4(self) -> None:
-        self.assertEqual(freedive.__version__, "1.0.4")
+    def test_version_is_1_0_5(self) -> None:
+        self.assertEqual(freedive.__version__, "1.0.5")
 
     def test_v104_all_human_benchmark_classifiers_and_grids(self) -> None:
         import numpy as np
@@ -459,6 +459,24 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
             detected_lit = {(int(r_i), int(c_i)) for r_i, c_i in np.argwhere(bright > 205.0)}
             self.assertEqual(detected_lit, lit_cells)
 
+        # 5. Yellow Start / Start Test (#FFD154) CTA button pixel fallback detector
+        yframe = np.zeros((720, 1280, 4), dtype=np.uint8)
+        yframe[80:620, :, 0] = 209
+        yframe[80:620, :, 1] = 135
+        yframe[80:620, :, 2] = 43
+        # Draw #FFD154 button centered at (640, 450), size 140x48 (BGR = 84, 209, 255)
+        yframe[426:474, 570:710, 0] = 84
+        yframe[426:474, 570:710, 1] = 209
+        yframe[426:474, 570:710, 2] = 255
+        ypf = reflex_runner.detect_blue_playfield(yframe)
+        self.assertIsNotNone(ypf)
+        assert ypf is not None
+        ypt = reflex_runner._find_yellow_button_in_frame(yframe, ypf)
+        self.assertIsNotNone(ypt)
+        assert ypt is not None
+        self.assertLessEqual(abs(ypt[0] - 640), 2)
+        self.assertLessEqual(abs(ypt[1] - 450), 2)
+
     def test_v101_log_bug_regressions(self) -> None:
         # 1. _send_hotkey uses backend.post(OSEvent(...)), NEVER backend.press()!
         posted = []
@@ -505,8 +523,9 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
         frame[100:580, :, 0] = 209
         frame[100:580, :, 1] = 135
         frame[100:580, :, 2] = 43
-        # Simulate thin header text ("Remaining 30") near top of arena
+        # Simulate BOTH thin header text AND a huge 400x80px white "Aim Trainer" start-screen heading!
         frame[125:140, 560:720, :3] = (255, 255, 255)
+        frame[210:285, 440:840, :3] = (255, 255, 255)
         # Draw a 90px circular white bullseye target centered at (820, 390)
         yy, xx = np.ogrid[:720, :1280]
         dist = np.sqrt((xx - 820) ** 2 + (yy - 390) ** 2)
