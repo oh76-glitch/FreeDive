@@ -1063,6 +1063,8 @@ class FreeDiveDesktopApp:
                 self.guide_ink.draw_arrow(args["x1"], args["y1"], args["x2"], args["y2"], args.get("label", ""))
             elif verb == "note":
                 self.guide_ink.show_note(args["x"], args["y"], args.get("text", ""))
+            elif verb == "show_card":
+                self.guide_ink.show_summary_card(args.get("title", "FreeDive"), args.get("text", ""))
             elif verb == "trail":
                 self.guide_ink.draw_flight_trail(args["x1"], args["y1"], args["x2"], args["y2"])
 

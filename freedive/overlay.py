@@ -296,7 +296,7 @@ class CompanionOverlay:
 
 
 class FloatingNoteCard:
-    """Individual dismissible on-screen Skydive annotation note card (always-on-top, capture-excluded)."""
+    """Individual dismissible + copyable on-screen Skydive+ annotation or summary card (always-on-top, capture-excluded)."""
 
     def __init__(
         self,
@@ -305,6 +305,10 @@ class FloatingNoteCard:
         y: float,
         text: str,
         *,
+        title: str = "Note",
+        max_chars: int = 260,
+        wrap_w: int = 260,
+        show_copy: bool = False,
         bg_color: str = PILL_BG,
         text_color: str = TEXT_PRIMARY,
         accent_color: str = GREEN,
@@ -313,6 +317,7 @@ class FloatingNoteCard:
     ) -> None:
         self.root = root
         self._on_close = on_close
+        self._full_text = (text or "").strip()
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
@@ -322,12 +327,12 @@ class FloatingNoteCard:
             pass
         self.win.configure(bg=accent_color)
 
-        self._inner = tk.Frame(self.win, bg=bg_color, padx=11, pady=8)
+        self._inner = tk.Frame(self.win, bg=bg_color, padx=12, pady=9)
         self._inner.pack(padx=1, pady=1)
 
         self._hdr = tk.Frame(self._inner, bg=bg_color)
         self._hdr.pack(fill="x")
-        self._badge = tk.Label(self._hdr, text="● Note", fg=accent_color, bg=bg_color, font=("Segoe UI Semibold", 8))
+        self._badge = tk.Label(self._hdr, text=f"● {title[:36]}", fg=accent_color, bg=bg_color, font=("Segoe UI Semibold", 8))
         self._badge.pack(side="left")
         self._close_btn = tk.Label(
             self._hdr, text="✕", fg=TEXT_MUTED, bg=bg_color, font=("Segoe UI Semibold", 9), cursor="hand2", padx=4
@@ -335,17 +340,25 @@ class FloatingNoteCard:
         self._close_btn.pack(side="right")
         self._close_btn.bind("<Button-1>", lambda _e: self.dismiss())
 
+        self._copy_btn = None
+        if show_copy:
+            self._copy_btn = tk.Label(
+                self._hdr, text="Copy", fg=accent_color, bg=bg_color, font=("Segoe UI Semibold", 8), cursor="hand2", padx=6
+            )
+            self._copy_btn.pack(side="right")
+            self._copy_btn.bind("<Button-1>", lambda _e: self._copy_text())
+
         self._body = tk.Label(
             self._inner,
-            text=text[:260],
+            text=self._full_text[:max_chars],
             fg=text_color,
             bg=bg_color,
             font=("Segoe UI", 9),
-            wraplength=260,
+            wraplength=wrap_w,
             justify="left",
             anchor="w",
         )
-        self._body.pack(anchor="w", pady=(4, 0))
+        self._body.pack(anchor="w", pady=(5, 0))
 
         self.win.update_idletasks()
         import ctypes
@@ -367,6 +380,16 @@ class FloatingNoteCard:
             self.win.geometry(f"+{px}+{py}")
         exclude_from_capture(top_hwnd)
 
+    def _copy_text(self) -> None:
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self._full_text)
+            if self._copy_btn is not None:
+                self._copy_btn.configure(text="Copied ✓")
+                self.win.after(1500, lambda: self._copy_btn and self._copy_btn.configure(text="Copy"))
+        except Exception:
+            pass
+
     def apply_style(self, bg_color: str, text_color: str, accent_color: str, opacity: float) -> None:
         try:
             self.win.configure(bg=accent_color)
@@ -375,6 +398,8 @@ class FloatingNoteCard:
                 w.configure(bg=bg_color)
             self._badge.configure(fg=accent_color, bg=bg_color)
             self._close_btn.configure(bg=bg_color)
+            if self._copy_btn is not None:
+                self._copy_btn.configure(fg=accent_color, bg=bg_color)
             self._body.configure(fg=text_color, bg=bg_color)
         except Exception:
             pass
@@ -499,8 +524,35 @@ class GuideInkOverlay:
             on_close=_rm,
         )
         self._notes.append(card)
-        # Keep at most 5 simultaneous on-screen sticky notes
         while len(self._notes) > 5:
+            oldest = self._notes.pop(0)
+            oldest.dismiss()
+        return card
+
+    def show_summary_card(self, title: str, text: str) -> FloatingNoteCard:
+        """Display a sleek Skydive+ Floating Summary / Answer Card (with Copy & Dismiss) near top-right."""
+        def _rm(n: FloatingNoteCard) -> None:
+            if n in self._notes:
+                self._notes.remove(n)
+
+        sw = self.root.winfo_screenwidth() or 1920
+        card = FloatingNoteCard(
+            self.root,
+            max(40, sw - 435),
+            92,
+            text,
+            title=title or "FreeDive Summary",
+            max_chars=1400,
+            wrap_w=385,
+            show_copy=True,
+            bg_color=self._bg_color,
+            text_color=self._text_color,
+            accent_color=self._accent_color,
+            opacity=max(0.92, self._opacity),
+            on_close=_rm,
+        )
+        self._notes.append(card)
+        while len(self._notes) > 4:
             oldest = self._notes.pop(0)
             oldest.dismiss()
         return card

@@ -735,7 +735,10 @@ class FreeDiveEngine:
             return "chat", "Yes, I'm here and listening!"
         if _re.match(r"^(?:can\s+you|could\s+you|would\s+you|please|will\s+you)$", low):
             return "ignore", ""
-        if _re.match(r"^(?:how\s+about\s+that|next\s+time[\s,]+(?:yes\s+)?i(?:'m|\s+am)\s+here|good\s+luck\b.*)$", low):
+        if _re.match(r"^(?:how\s+about\s+that|next\s+time[\s,]+(?:yes\s+)?i(?:'m|\s+am)\s+here|good\s+luck\b.*|to\s+you,\s+\w+|can\s+you\s+take\s+us)$", low):
+            return "ignore", ""
+        # Self-UI / hotkey echo guard ("Control Space, I share this mic Press to talk...")
+        if _re.search(r"\b(?:control\s+space.*press\s+to\s+talk|press\s+to\s+talk.*control\s+space)\b", low):
             return "ignore", ""
         if _re.match(r"^(?:hi|hello|hey)(?:[\s,!]+|$)", low) and not _TASK_CUE.search(low):
             return "chat", "Hey! Tell me what you'd like me to do."
@@ -1004,7 +1007,11 @@ class FreeDiveEngine:
             (r"\bshrimp\s+test\b", "chimp test"),
             (r"\bsequence\s+of\s+memory\b", "sequence memory"),
             (r"\banti[\s\-]+gravity\b", "Antigravity"),
-            (r"\byou\s+tube\b", "YouTube"),
+            (r"\b(?:you|your)\s+tube\b", "YouTube"),
+            (r"\bopen\s+youtube\s+and\s+set\b", "open YouTube and search"),
+            (r"^\s*i'?ll\s+open\b", "open"),
+            (r"\bopen\s+google\s+maps\s+(?:and|in)\s+(?:google\s+)?chrome\b", "open Google Maps"),
+            (r"\bmr\.?\s+beast\b", "MrBeast"),
             (r"\bnote\s+pad\b", "Notepad"),
             (r"\bmicrosoft\s+world\b", "Microsoft Word"),
             (r"\btrading\s+(?:you|view)\b", "TradingView"),
@@ -1135,6 +1142,7 @@ class FreeDiveEngine:
                 if ok_g:
                     self._record_recent(norm_task, g_reply[:160])
                     self.on_step("Got response from Google Gemini", "done", 0.0)
+                    self.on_draw("show_card", {"title": "Gemini Answer", "text": g_reply[:1400]})
                     self.on_say(g_reply[:450])
                     self.on_state("done", "Done")
                     self.on_task_done("done", g_reply[:450])
@@ -1398,6 +1406,185 @@ class FreeDiveEngine:
                 self._busy = False
                 return
 
+        # 00b-intel. Apex Intelligence Lane 1: Real YouTube Video Transcript Summarizer (ZERO hallucination!)
+        # Handles: "open a YouTube video on <topic> and give me a summary", "summarize this YouTube video",
+        # "summarize a YouTube video about <topic>", even with "don't want to watch / use Gemini"!
+        if not guide and _re.search(r"\b(?:summar(?:ize|y|ise)|tl;?dr|key\s+(?:points?|takeaways?)|what\s+does\s+this\s+(?:video|page|article)\s+say)\b", norm_task, _re.I):
+            wants_yt_sum = bool(_re.search(r"\b(?:youtube|video)\b", norm_task, _re.I))
+            wants_page_sum = bool(_re.search(r"\b(?:this\s+(?:page|article|site|tab|screen|webpage)|current\s+page|what(?:'s|\s+is)\s+on\s+(?:this\s+page|my\s+screen))\b", norm_task, _re.I))
+            if wants_yt_sum or wants_page_sum:
+                use_gem_sum = bool(_re.search(r"\b(?:gemini|antigravity)\b", norm_task, _re.I))
+                wants_open_vid = bool(_re.search(r"\b(?:open|play|pull\s+up)\b", norm_task, _re.I)) and not bool(
+                    _re.search(r"\b(?:don'?t|do\s+not|without)\s+open", norm_task, _re.I)
+                )
+                # Extract explicit YouTube topic if user named one (e.g. "open a YouTube video on how to wind an automatic watch and give me a summary")
+                topic_q = ""
+                if wants_yt_sum and not _re.search(r"\b(?:this|the\s+current|that)\s+(?:youtube\s+)?video\b", norm_task, _re.I):
+                    m_yt_top = _re.search(
+                        r"\byoutube\s+video\s+(?:on|about|for|of|explaining|showing)\s+(.+?)(?:\s*(?:and\s+(?:give|tell|make|summarize)|i\s+don'?t\s+want|give\s+me|\.|$))",
+                        norm_task,
+                        _re.I,
+                    )
+                    if not m_yt_top:
+                        m_yt_top = _re.search(
+                            r"\bvideo\s+(?:on|about|for|explaining)\s+(.+?)(?:\s*(?:and\s+(?:give|tell|summarize)|i\s+don'?t\s+want|give\s+me|\.|$))",
+                            norm_task,
+                            _re.I,
+                        )
+                    if m_yt_top:
+                        raw_top = m_yt_top.group(1).strip(" ,.\"")
+                        # Handle self-corrections like "how to wind the watch, or like how to wind an automatic watch"
+                        if _re.search(r"\bor\s+like\b", raw_top, _re.I):
+                            raw_top = _re.split(r"\bor\s+like\b", raw_top, flags=_re.I)[-1].strip(" ,.\"")
+                        topic_q = raw_top
+
+                if not live:
+                    msg = f'Would summarize {"YouTube: " + topic_q if topic_q else "current page/video"} (dry-run)'
+                    self.on_step(msg, "done", 0.05)
+                    self.on_state("done", "Done")
+                    self.on_task_done("done", msg)
+                    self._busy = False
+                    return
+
+                from .uia_bridge import snapshot_elements_with_context
+                from .web_intel import (
+                    extract_youtube_video_id,
+                    fetch_webpage_text,
+                    fetch_youtube_info_and_transcript,
+                    summarize_content,
+                )
+                from .win_helpers import open_url_in_chrome, resolve_youtube_first_video
+
+                self.on_state("working", "Reading real content…")
+                video_url = ""
+                page_url = ""
+                fallback_uia_text = ""
+
+                if topic_q:
+                    self.on_step(f'Finding YouTube video: "{topic_q[:36]}"', "working", 0.0)
+                    video_url = await asyncio.to_thread(resolve_youtube_first_video, topic_q)
+                    if wants_open_vid and video_url:
+                        await asyncio.to_thread(open_url_in_chrome, video_url)
+                        self.on_step("Opened video in Chrome", "done", 0.2)
+                else:
+                    # Inspect active Chrome URL & visible UIA text
+                    _tbl_s, _inf_s, _w_s, ctx_s = await asyncio.to_thread(
+                        snapshot_elements_with_context, fallback_hwnd=target_hwnd, limit=50, budget_s=0.40
+                    )
+                    page_url = (ctx_s.url or "").strip()
+                    fallback_uia_text = " · ".join(ctx_s.visible_text or [])
+                    if extract_youtube_video_id(page_url):
+                        video_url = page_url
+
+                if video_url and extract_youtube_video_id(video_url):
+                    self.on_step("Extracting real YouTube transcript…", "working", 0.0)
+                    info = await asyncio.to_thread(fetch_youtube_info_and_transcript, video_url)
+                    if info.get("ok"):
+                        v_title = str(info.get("title") or topic_q or "YouTube Video")
+                        v_body = str(info.get("transcript") or info.get("description") or "")
+                        self.on_state("thinking", "Summarizing video…")
+                        ok_sum, card_txt, spoken_txt = await asyncio.to_thread(
+                            summarize_content,
+                            v_title,
+                            v_body,
+                            source_kind="YouTube video",
+                            extra_context=str(info.get("description") or ""),
+                            use_gemini=use_gem_sum,
+                            ollama_model=self.settings.provider,
+                            return_to_hwnd=target_hwnd,
+                        )
+                        if ok_sum:
+                            self.on_log(f"Fast-lane [yt_summary]: title={v_title!r} chars={len(v_body)} gem={use_gem_sum}")
+                            self._record_recent(norm_task, spoken_txt[:160])
+                            self.on_step(f'Summarized "{v_title[:36]}"', "done", 0.0)
+                            self.on_draw("show_card", {"title": f"Summary · {v_title[:28]}", "text": card_txt})
+                            self.on_say(spoken_txt)
+                            self.on_state("done", "Done")
+                            self.on_task_done("done", card_txt)
+                            self._busy = False
+                            return
+                elif page_url:
+                    self.on_step(f"Reading webpage: {page_url[:40]}", "working", 0.0)
+                    pinfo = await asyncio.to_thread(fetch_webpage_text, page_url)
+                    p_title = str(pinfo.get("title") or page_url[:40]) if pinfo.get("ok") else page_url[:40]
+                    p_body = str(pinfo.get("text") or "") if pinfo.get("ok") else fallback_uia_text
+                    if p_body or fallback_uia_text:
+                        self.on_state("thinking", "Summarizing page…")
+                        ok_sum, card_txt, spoken_txt = await asyncio.to_thread(
+                            summarize_content,
+                            p_title,
+                            p_body or fallback_uia_text,
+                            source_kind="webpage",
+                            extra_context=fallback_uia_text,
+                            use_gemini=use_gem_sum,
+                            ollama_model=self.settings.provider,
+                            return_to_hwnd=target_hwnd,
+                        )
+                        if ok_sum:
+                            self.on_log(f"Fast-lane [page_summary]: url={page_url!r} chars={len(p_body)}")
+                            self._record_recent(norm_task, spoken_txt[:160])
+                            self.on_step(f'Summarized "{p_title[:36]}"', "done", 0.0)
+                            self.on_draw("show_card", {"title": f"Summary · {p_title[:28]}", "text": card_txt})
+                            self.on_say(spoken_txt)
+                            self.on_state("done", "Done")
+                            self.on_task_done("done", card_txt)
+                            self._busy = False
+                            return
+
+        # 00b-yt-ts. Apex Intelligence Lane 2: 1-Shot Compound YouTube Play + Latest + Timestamp (&t=Ns!)
+        # Handles: "Open YouTube, open MrBeast latest video and start from minute 10" in 0.8s instead of 67s!
+        if not guide and _re.search(r"\byoutube\b", norm_task, _re.I) and _re.search(
+            r"\b(?:minute\s*(?:number\s*)?\d+|\d+(?:st|nd|rd|th)\s+minute|\b\d{1,2}:\d{2}\b|latest\s+(?:youtube\s+)?video)\b",
+            norm_task,
+            _re.I,
+        ):
+            start_secs = 0
+            m_min_a = _re.search(r"\bminute\s+(?:number\s+)?(\d{1,3})\b", norm_task, _re.I)
+            m_min_b = _re.search(r"\b(\d{1,3})(?:st|nd|rd|th)\s+minute\b", norm_task, _re.I)
+            m_mmss = _re.search(r"\b(\d{1,2}):(\d{2})\b", norm_task)
+            if m_min_a:
+                start_secs = int(m_min_a.group(1)) * 60
+            elif m_min_b:
+                start_secs = int(m_min_b.group(1)) * 60
+            elif m_mmss:
+                start_secs = int(m_mmss.group(1)) * 60 + int(m_mmss.group(2))
+
+            want_latest = bool(_re.search(r"\b(?:latest|newest|most\s+recent)\b", norm_task, _re.I))
+            # Extract creator / video query cleanly
+            yt_compound_q = ""
+            for qpat in (
+                r"\blatest\s+(?:youtube\s+)?video\s+(?:for|by|of|from)\s+([A-Za-z0-9 ._-]{2,40}?)(?:\s+(?:and|at|from|make|start)\b|[,.]|$)",
+                r"\bopen\s+([A-Za-z0-9 ._-]{2,35}?)(?:'s)?\s+(?:latest|newest)\s+(?:youtube\s+)?video\b",
+                r"\b(?:open|play|watch)\s+youtube[,\s]+(?:and\s+)?(?:open|play|watch|search(?:\s+for)?)\s+([A-Za-z0-9 ._-]{2,40}?)(?:\s+(?:and|at|from|make|start)\b|[,.]|$)",
+                r"\b(?:play|watch|open)\s+([A-Za-z0-9 ._-]{2,40}?)\s+(?:on\s+youtube\s+)?(?:at|from)\s+(?:minute|\d+:\d+)\b",
+            ):
+                mq = _re.search(qpat, norm_task, _re.I)
+                if mq:
+                    cand_q = mq.group(1).strip(" ,.\"'")
+                    if cand_q and cand_q.lower() not in ("youtube", "the", "a", "video", "it", "the latest video"):
+                        yt_compound_q = cand_q
+                        break
+            if yt_compound_q:
+                from .win_helpers import open_url_in_chrome, resolve_youtube_first_video
+
+                if live:
+                    watch_url = await asyncio.to_thread(
+                        resolve_youtube_first_video, yt_compound_q, latest=want_latest, start_seconds=start_secs
+                    )
+                    await asyncio.to_thread(open_url_in_chrome, watch_url)
+                ts_lbl = f" from {start_secs // 60}:{start_secs % 60:02d}" if start_secs > 0 else ""
+                lat_lbl = " latest video" if want_latest else ""
+                msg = f'Playing "{yt_compound_q}"{lat_lbl} on YouTube{ts_lbl}.'
+                self.on_log(f"Fast-lane [yt_compound]: query={yt_compound_q!r} latest={want_latest} t={start_secs}s")
+                self._record_recent(norm_task, msg)
+                self.on_step(msg if live else f"{msg} (dry-run)", "done", 0.4)
+                if live:
+                    self.on_say(msg)
+                self.on_state("done", "Done")
+                self.on_task_done("done", msg)
+                self._busy = False
+                return
+
         # 00b. Instant YouTube Play-First-Video fast-lane (~0.8s — plays top video even without saying "on YouTube"!)
         m_yt_play = _re.match(
             r"^(?:(?:play|watch|put\s+on|listen\s+to)\s+(?:(?:a\s+)?(?:song|video|music)\s+(?:for|by|of)\s+)?(.+?)\s+(?:on\s+)?youtube|"
@@ -1610,10 +1797,10 @@ class FreeDiveEngine:
                 cand = _OFFICE_APP_ALIASES[cand.lower()]
             explicit_open = bool(_re.match(r"^(?:open|launch|start|run|go\s+to|visit)\b", clean_cmd, _re.I))
             if cand and len(cand.split()) <= 4 and (explicit_open or "." in cand or cand.lower() in (
-                "google chrome", "chrome", "youtube", "google", "notepad", "calculator", "spotify",
+                "google chrome", "chrome", "youtube", "google", "google maps", "maps", "notepad", "calculator", "spotify",
                 "discord", "steam", "epic games", "antigravity", "vs code", "vscode", "edge",
                 "settings", "sound settings", "display settings", "terminal", "file explorer", "explorer",
-                "whatsapp", "gmail", "github", "chatgpt", "gemini", "tradingview",
+                "whatsapp", "gmail", "github", "chatgpt", "gemini", "tradingview", "human benchmark",
                 "word", "microsoft word", "excel", "microsoft excel", "powerpoint", "microsoft powerpoint", "outlook", "teams",
             )):
                 from .win_helpers import _DOMAIN_RE, find_installed_app

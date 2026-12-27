@@ -300,10 +300,11 @@ need_vision           (use when you must SEE pixels: video thumbnails, PDF pages
 done "brief feedback" (emit ONLY after goal is completed!)
 
 Rules:
-- Put EACH command on its own line (NEVER write `type "x" press return` on one line!).
+- Put EACH command on its own line (NEVER write `type "x" press return` on one line, and NEVER emit bare `press` or bare `scroll` without arguments!).
 - For playing a song/video on YouTube, prefer `youtube_play "query"`!
 - For Chrome search engine settings, use `open "chrome://settings/search"`. For Windows sound/display settings, use `open "ms-settings:sound"` / `open "ms-settings:display"`.
-- For essays, reports, Word docs, Excel tables, or deep questions, prefer `gemini_write`, `gemini_doc`, `gemini_excel`, or `ask_gemini`.
+- NEVER use `gemini_write` on YouTube or web pages unless the user is inside an active text editor (Notepad, Word, Docs, email compose)! To summarize or answer a question, use `ask_gemini` or `say`.
+- For canvas/board games (like Chess), NEVER type algebraic moves like `type "Qe2"` — emit `need_vision` and click the piece square then the destination square!
 - Before acting, check `Open tabs:` and `Already completed:`. If every requested tab/page/app is ALREADY open or completed, emit `done "..."` immediately — NEVER call `focus` just to verify already-open tabs.
 - If the user is just chatting/asking a question, reply ONLY with `say "..."` then `done "ok"`. Do NOT click or type.
 - NEVER repeat anything in `Already completed`. Move to the next unfinished step or emit `done "..."`."""
@@ -1234,6 +1235,7 @@ class FastOllamaPlanner:
                             last_summary = g_reply[:420]
                             if on_step:
                                 on_step("Got answer from Gemini", "done", time.perf_counter() - t_g)
+                            executor.on_draw("show_card", {"title": "Gemini Answer", "text": g_reply[:1400]})
                             executor.on_say(g_reply[:420])
                             saw_done = True
                         else:
@@ -1256,15 +1258,24 @@ class FastOllamaPlanner:
                         last_verb = "gemini_write"
                         turn_cmds.append(f'gemini_write "{g_prompt[:40]}"')
                         if ok_g:
-                            if live:
-                                if cur_target_hwnd:
-                                    focus_hwnd(cur_target_hwnd)
-                                    await asyncio.sleep(0.15)
-                                type_cmd = Command("type", {"text": g_reply}, f'type "{g_reply[:40]}..."', 0)
-                                await executor.execute(type_cmd, frame)
-                            last_summary = "Done — drafted with Gemini and pasted right into your document."
-                            if on_step:
-                                on_step("Drafted with Gemini & pasted", "done", time.perf_counter() - t_g)
+                            cur_title_low = _hwnd_title(cur_target_hwnd).lower() if cur_target_hwnd else ""
+                            if "youtube" in cur_title_low:
+                                # Never paste text onto YouTube — show a clean Skydive+ Floating Card + speak instead!
+                                executor.on_draw("show_card", {"title": "Gemini Summary", "text": g_reply[:1400]})
+                                executor.on_say(g_reply[:380])
+                                last_summary = g_reply[:420]
+                                if on_step:
+                                    on_step("Displayed Gemini summary card", "done", time.perf_counter() - t_g)
+                            else:
+                                if live:
+                                    if cur_target_hwnd:
+                                        focus_hwnd(cur_target_hwnd)
+                                        await asyncio.sleep(0.15)
+                                    type_cmd = Command("type", {"text": g_reply}, f'type "{g_reply[:40]}..."', 0)
+                                    await executor.execute(type_cmd, frame)
+                                last_summary = "Done — drafted with Gemini and pasted right into your document."
+                                if on_step:
+                                    on_step("Drafted with Gemini & pasted", "done", time.perf_counter() - t_g)
                             saw_done = True
                         else:
                             last_summary = g_reply

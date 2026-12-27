@@ -350,8 +350,52 @@ class TestEngineDryRunFastLanes(unittest.TestCase):
         fut = asyncio.run_coroutine_threadsafe(self.engine._run_task_serialized(text), self.engine._loop)
         fut.result(timeout=8.0)
 
-    def test_version_is_1_0_5(self) -> None:
-        self.assertEqual(freedive.__version__, "1.0.5")
+    def test_version_is_1_1_0(self) -> None:
+        self.assertEqual(freedive.__version__, "1.1.0")
+
+    def test_v110_apex_intelligence_and_log_regressions(self) -> None:
+        from freedive import web_intel
+
+        # 1. YouTube video ID extractor + XML/JSON3 caption cleaner + speakable TL;DR
+        self.assertEqual(web_intel.extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=60s"), "dQw4w9WgXcQ")
+        self.assertEqual(web_intel.extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        self.assertEqual(web_intel.extract_youtube_video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        self.assertIsNone(web_intel.extract_youtube_video_id("https://www.google.com/maps"))
+
+        xml_sample = '<transcript><text start="0" dur="3">Turn the crown &amp; clockwise 30 times.</text><text start="3" dur="2">Stop gently.</text></transcript>'
+        self.assertEqual(web_intel._clean_xml_captions(xml_sample), "Turn the crown & clockwise 30 times. Stop gently.")
+        json3_sample = '{"events":[{"segs":[{"utf8":"Wind"},{"utf8":" clockwise."}]},{"segs":[{"utf8":"Done."}]}]}'
+        self.assertEqual(web_intel._clean_xml_captions(json3_sample), "Wind clockwise. Done.")
+        self.assertIn("Turn crown clockwise", web_intel.speakable_tldr("• Turn crown clockwise 30 times.\n• Set the time."))
+
+        # 2. Self-UI echo & ambient fragments from freedive.log are dropped in 0ms
+        self.assertEqual(
+            eng_mod.FreeDiveEngine.classify_intent("Control Space, I share this mic Press to talk, Control Space, I share this mic")[0],
+            "ignore",
+        )
+        self.assertEqual(eng_mod.FreeDiveEngine.classify_intent("to you, Tom.")[0], "ignore")
+        self.assertEqual(eng_mod.FreeDiveEngine.classify_intent("Can you take us?")[0], "ignore")
+
+        # 3. Real 2026-12-26 / 2026-12-27 log utterances route instantly via Apex fast-lanes
+        v110_cases = [
+            (
+                "Listen, I need you to open a YouTube video on how to wind the watch, or like how to wind an automatic watch and give me a summary. I don't want to watch the videos there. Give me a really concise summary and if you don't have a model built in, use Antigravity or the Gemini.",
+                "how to wind an automatic watch",
+            ),
+            (
+                "Open YouTube, open Mr. Beast and make open the latest YouTube video for Mr. Beast and make it the 10th minute, minute number 10 and start it from minute number 10.",
+                'playing "mrbeast" latest video on youtube from 10:00',
+            ),
+            ("Open your tube and set MrBeast", 'searched youtube for "mrbeast"'),
+            ("Open Google Maps and Google Chrome.", "google maps"),
+            ("I'll open Google Chrome.", "google chrome"),
+            ("Summarize this page please.", "current page/video"),
+        ]
+        for prompt, expected_sub in v110_cases:
+            self.done.clear()
+            self._run_sync(prompt)
+            self.assertTrue(self.done, f"No completion for {prompt!r}")
+            self.assertIn(expected_sub, self.done[-1][1].lower(), f"{prompt!r} -> {self.done[-1]}")
 
     def test_v104_all_human_benchmark_classifiers_and_grids(self) -> None:
         import numpy as np

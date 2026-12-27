@@ -41,11 +41,29 @@ if sys.stdout is None or sys.stderr is None:
         sys.stderr = _log_file
 
 try:
+    import ctypes
     from . import __version__
+
+    # Single-instance Windows Named Mutex guard: prevents duplicate FreeDive processes fighting over mic/mouse/GPU!
+    _mutex_name = "Local\\FreeDive_SingleInstance_Mutex_v1"
+    _mutex_handle = ctypes.windll.kernel32.CreateMutexW(None, False, _mutex_name)
+    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        _root_logger.info("FreeDive is already running — focusing existing window and exiting duplicate instance.")
+        try:
+            hwnd_existing = ctypes.windll.user32.FindWindowW(None, "FreeDive")
+            if hwnd_existing:
+                ctypes.windll.user32.ShowWindow(hwnd_existing, 9)  # SW_RESTORE
+                ctypes.windll.user32.SetForegroundWindow(hwnd_existing)
+        except Exception:
+            pass
+        sys.exit(0)
+
     from .app import main
 
     _root_logger.info("Launching FreeDive v%s", __version__)
     main()
+except SystemExit:
+    raise
 except Exception:
     _root_logger.exception("Fatal startup error")
     raise

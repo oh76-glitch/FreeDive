@@ -176,6 +176,8 @@ _WINDOWS_SETTINGS_PAGES: dict[str, str] = {
 _KNOWN_WEBSITES: dict[str, str] = {
     "youtube": "https://www.youtube.com",
     "google": "https://www.google.com",
+    "google maps": "https://www.google.com/maps",
+    "maps": "https://www.google.com/maps",
     "gmail": "https://mail.google.com",
     "github": "https://github.com",
     "chatgpt": "https://chatgpt.com",
@@ -187,6 +189,7 @@ _KNOWN_WEBSITES: dict[str, str] = {
     "twitter": "https://x.com",
     "x": "https://x.com",
     "tradingview": "https://www.tradingview.com",
+    "human benchmark": "https://humanbenchmark.com",
 }
 
 _DOMAIN_RE = re.compile(
@@ -196,12 +199,19 @@ _DOMAIN_RE = re.compile(
 )
 
 
-def resolve_youtube_first_video(query: str, timeout_s: float = 4.0) -> str:
-    """Resolve the top YouTube watch URL for `query`, falling back to search results URL."""
+def resolve_youtube_first_video(
+    query: str,
+    timeout_s: float = 4.0,
+    *,
+    latest: bool = False,
+    start_seconds: int = 0,
+) -> str:
+    """Resolve the top (or latest) YouTube watch URL for `query`, with optional `&t=<sec>s` start offset."""
     from urllib.parse import quote_plus
 
     q = (query or "").strip()
-    search_url = f"https://www.youtube.com/results?search_query={quote_plus(q)}"
+    sp = "&sp=CAI%253D" if latest else ""  # YouTube sort by Upload Date
+    search_url = f"https://www.youtube.com/results?search_query={quote_plus(q)}{sp}"
     if not q:
         return "https://www.youtube.com"
     try:
@@ -224,7 +234,8 @@ def resolve_youtube_first_video(query: str, timeout_s: float = 4.0) -> str:
             if not m:
                 m = re.search(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"', resp.text)
             if m:
-                return f"https://www.youtube.com/watch?v={m.group(1)}"
+                t_suffix = f"&t={int(start_seconds)}s" if int(start_seconds) > 0 else ""
+                return f"https://www.youtube.com/watch?v={m.group(1)}{t_suffix}"
     except Exception:
         pass
     return search_url
